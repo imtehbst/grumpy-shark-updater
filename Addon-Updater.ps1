@@ -10,7 +10,8 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 [Windows.Forms.Application]::EnableVisualStyles()
 
-$config  = Read-Config
+try { $config = Read-Config }
+catch { [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Grumpy Shark Addon Updater', 'OK', 'Error'); exit 1 }
 $state   = Read-State
 $results = @{}   # addon name -> status from the last check
 $work    = New-WorkFolder   # kept all session so Update reuses what Check downloaded; removed on close

@@ -80,7 +80,11 @@ function Read-Config {
     if (-not (Test-Path $ConfigPath)) {
         Write-FileRetry $ConfigPath (@{ addonsPath = ''; flavor = 'forever'; curseforgeGameVersionTypeId = 88568; addons = @() } | ConvertTo-Json)
     }
-    $c = Get-Content $ConfigPath -Raw | ConvertFrom-Json
+    try { $c = Get-Content $ConfigPath -Raw | ConvertFrom-Json }
+    catch {
+        $bak = if (Test-Path "$ConfigPath.bak") { " A copy from before the last save is in addons.json.bak: rename it to addons.json to get your list back." } else { '' }
+        throw "addons.json is damaged and can't be read ($($_.Exception.Message.Split([char]10)[0].Trim())).$bak"
+    }
     $c.addons = @($c.addons | Where-Object { $_ })   # PS 5.1 reads [] as $null
     return $c
 }
@@ -136,7 +140,11 @@ function Write-FileRetry($path, $text) {
     }
 }
 
-function Save-Config($config) { Write-FileRetry $ConfigPath ($config | ConvertTo-Json -Depth 5) }
+function Save-Config($config) {
+    # keep the last good list so a bad save or hand edit can be undone by renaming addons.json.bak
+    if (Test-Path $ConfigPath) { Copy-Item $ConfigPath "$ConfigPath.bak" -Force }
+    Write-FileRetry $ConfigPath ($config | ConvertTo-Json -Depth 5)
+}
 
 function Read-State {
     $s = @{}
@@ -161,7 +169,20 @@ function Test-WowRunning {
 }
 
 function Get-GithubLatest($config, $addon) {
-    $rel = Get-Json "https://api.github.com/repos/$($addon.repo)/releases/latest"
+    # The newest release can be missing its zips for a while (still uploading, or a broken build),
+    # so walk back through the newest few full releases and take the first one with a usable zip.
+    $rels = @(Get-Json "https://api.github.com/repos/$($addon.repo)/releases?per_page=5" | ForEach-Object { $_ } | Where-Object { -not $_.draft -and -not $_.prerelease })
+    $firstError = $null
+    foreach ($rel in $rels) {
+        try { return Get-GithubAsset $config $addon $rel }
+        catch { if (-not $firstError) { $firstError = $_.Exception.Message } }
+    }
+    if (-not $rels) { throw 'no releases on GitHub' }
+    if ($rels.Count -gt 1) { $firstError += " (the $($rels.Count - 1) release(s) before it had none either)" }
+    throw $firstError
+}
+
+function Get-GithubAsset($config, $addon, $rel) {
     $zips = @($rel.assets | Where-Object { $_.name -like '*.zip' })
     $asset = $null
     if ($addon.assetPattern) {

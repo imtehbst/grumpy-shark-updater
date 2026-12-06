@@ -8,5 +8,6 @@
   { "name": "Crafter's Journal",         "source": "github", "repo": "brunobasas/CraftersJournal", "assetPattern": "-forever\\.zip$", "folder": "CraftersJournal", "curseId": 1752523 },
   { "name": "Details",                   "source": "curseforge", "projectId": 61284, "folder": "Details" },
   { "name": "DungeonJournal",            "source": "curseforge", "projectId": 1707971, "folder": "ForeverDungeonJournal" },
-  { "name": "Forever Fishing",           "source": "curseforge", "projectId": 1708816, "folder": "ForeverFishing" }
+  { "name": "Forever Fishing",           "source": "curseforge", "projectId": 1708816, "folder": "ForeverFishing" },
+  { "name": "Cheap Upgrades",            "source": "curseforge", "projectId": 1796167, "folder": "CheapUpgrades" }
 ]
