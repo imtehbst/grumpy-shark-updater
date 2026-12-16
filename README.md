@@ -24,7 +24,7 @@ That's it. From then on, open it and click **Update now** whenever it says updat
 | **Update now** | Installs every ticked addon that has a new version. |
 | **Undo last update** | Puts back the versions from before your last update. Old copies are kept in the `backups` folder (last 3 updates). |
 | **Find my addons** | Looks through your AddOns folder for addons it knows how to update. |
-| GitHub link box | In the Find my addons window: add an addon that's only on GitHub by pasting its link. |
+| Link box | In the Find my addons window: add an addon it didn't find by pasting its GitHub or CurseForge link (or CurseForge Project ID). |
 | Right-click a row | **Stop tracking this addon** (its files are left alone). |
 
 WoW can stay open while it updates. Type `/reload` in game afterwards.

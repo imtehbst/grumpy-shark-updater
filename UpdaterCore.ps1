@@ -476,6 +476,25 @@ function New-GithubEntry($config, $link) {
     return $entry
 }
 
+# Adds a CurseForge addon by page link (curseforge.com/wow/addons/<slug>) or by its Project ID number.
+# A link is read for the Project ID the page shows. Throws if it has no Forever release to download.
+function New-CurseforgeEntry($config, $text) {
+    $id = if ($text -match '^\d+$') { $text }; $slug = ''
+    if ($text -match 'curseforge\.com/wow/addons/([\w-]+)') {
+        $slug = $Matches[1]
+        $c = New-WebClient
+        $html = try { Wait-Task $c.DownloadStringTaskAsync("https://www.curseforge.com/wow/addons/$slug") $c } catch { '' }
+        if ($html -match 'Project ID\D{0,120}?(\d{3,})') { $id = $Matches[1] }
+        if (-not $id) { throw "couldn't read the Project ID from that page. Paste the Project ID number shown on it instead." }
+    }
+    if (-not $id) { throw 'That is not a CurseForge addon link or Project ID.' }
+    $name = if ($slug) { (Get-Culture).TextInfo.ToTitleCase(($slug -replace '-', ' ')) } else { "CurseForge $id" }
+    $entry = [pscustomobject]@{ name = $name; source = 'curseforge'; projectId = [int]$id; folder = ''; hold = $false }
+    try { Get-CurseforgeLatest $config $entry | Out-Null }
+    catch { throw "$name has no WoW $($config.flavor) release on CurseForge." }
+    return $entry
+}
+
 function New-WorkFolder {
     # Tidy up folders left behind if the app was ever killed mid-job.
     Get-ChildItem $env:TEMP -Directory -Filter 'wow-updater-*' -ErrorAction SilentlyContinue |
