@@ -476,6 +476,26 @@ function New-GithubEntry($config, $link) {
     return $entry
 }
 
+# Name and folder for a CurseForge project that is already installed: from known-addons.json, else from a
+# folder whose .toc names the project. Empty when it isn't installed yet (the first install records the folder).
+function Find-CurseforgeFolder($config, $id) {
+    $knownPath = Join-Path $Root 'known-addons.json'
+    if (Test-Path $knownPath) {
+        $known = Get-Content $knownPath -Raw | ConvertFrom-Json; $known = @($known)
+        $k = $known | Where-Object { [string]$_.projectId -eq [string]$id -or (@($_.curseId) | ForEach-Object { [string]$_ }) -contains [string]$id } | Select-Object -First 1
+        if ($k) { return @{ name = $k.name; folder = $k.folder } }
+    }
+    if ($config.addonsPath -and (Test-Path $config.addonsPath)) {
+        foreach ($dir in Get-ChildItem $config.addonsPath -Directory | Sort-Object { $_.Name.Length }) {
+            if ((Get-TocField $dir.FullName 'X-Curse-Project-ID') -eq [string]$id) {
+                $title = Format-TocTitle (Get-TocField $dir.FullName 'Title')
+                return @{ name = $(if ($title) { $title } else { $dir.Name }); folder = $dir.Name }
+            }
+        }
+    }
+    return @{ name = ''; folder = '' }
+}
+
 # Adds a CurseForge addon by page link (curseforge.com/wow/addons/<slug>) or by its Project ID number.
 # A link is read for the Project ID the page shows. Throws if it has no Forever release to download.
 function New-CurseforgeEntry($config, $text) {
@@ -489,7 +509,9 @@ function New-CurseforgeEntry($config, $text) {
     }
     if (-not $id) { throw 'That is not a CurseForge addon link or Project ID.' }
     $name = if ($slug) { (Get-Culture).TextInfo.ToTitleCase(($slug -replace '-', ' ')) } else { "CurseForge $id" }
-    $entry = [pscustomobject]@{ name = $name; source = 'curseforge'; projectId = [int]$id; folder = ''; hold = $false }
+    $folder = Find-CurseforgeFolder $config $id
+    if ($folder.name) { $name = $folder.name }
+    $entry = [pscustomobject]@{ name = $name; source = 'curseforge'; projectId = [int]$id; folder = [string]$folder.folder; hold = $false }
     try { Get-CurseforgeLatest $config $entry | Out-Null }
     catch { throw "$name has no WoW $($config.flavor) release on CurseForge." }
     return $entry
