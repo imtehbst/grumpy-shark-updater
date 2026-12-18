@@ -241,7 +241,9 @@ function Set-AddonsPath($path) {
 function Get-InstalledText($addon) {
     if ($state[$addon.name]) { return (Format-Version $state[$addon.name]) }
     if (-not $config.addonsPath) { return '' }
-    $v = Get-TocVersion (Join-Path $config.addonsPath $addon.folder)
+    $dir = @($addon.folder) + @($addon.folders) | Where-Object { $_ } | Select-Object -First 1   # added by link: no folder until installed
+    if (-not $dir) { return 'not installed' }
+    $v = Get-TocVersion (Join-Path $config.addonsPath $dir)
     if ($v) { return (Format-Version (($v -split ' \| ')[0] -replace '^##\s*Version\s*:\s*', '' -replace '\s*\[.*$', '')) }
     return 'not installed'
 }
@@ -378,11 +380,11 @@ function Show-FindDialog {
     $note = New-Object Windows.Forms.Label
     $note.Location = New-Object Drawing.Point(16, 262); $note.Size = New-Object Drawing.Size(512, 60)
     $note.ForeColor = $muted
-    $note.Text = if ($bad.Count) { 'No WoW Forever version on CurseForge: ' + ($bad.name -join ', ') } else { "Not listed? It isn't on CurseForge or WoWInterface for Forever - add it by GitHub link below." }
+    $note.Text = if ($bad.Count) { 'No WoW Forever version on CurseForge: ' + ($bad.name -join ', ') } else { "Not listed? Paste its GitHub or CurseForge link below." }
     $dlg.Controls.Add($note)
 
     $linkLbl = New-Object Windows.Forms.Label
-    $linkLbl.Text = 'Add from a GitHub link (github.com/owner/repo):'
+    $linkLbl.Text = 'Add from a GitHub or CurseForge link (or a CurseForge Project ID):'
     $linkLbl.Location = New-Object Drawing.Point(16, 326); $linkLbl.AutoSize = $true
     $dlg.Controls.Add($linkLbl)
     $link = New-Object Windows.Forms.TextBox
@@ -417,8 +419,9 @@ function Show-FindDialog {
     $script:added = 0
     $btnLink.add_Click({
         try {
-            $e = New-GithubEntry $config $link.Text.Trim()
-            if ($config.addons.name -contains $e.name) { throw "$($e.name) is already on your list." }
+            $t = $link.Text.Trim()
+            $e = if ($t -match 'curseforge\.com|^\d+$') { New-CurseforgeEntry $config $t } else { New-GithubEntry $config $t }
+            if ($config.addons.name -contains $e.name -or ($e.projectId -and $config.addons.projectId -contains $e.projectId)) { throw "$($e.name) is already on your list." }
             Add-Tracked @($e); $script:added++
             $note.ForeColor = $kelp; $note.Text = "Added $($e.name)."; $link.Text = ''
         } catch { $note.ForeColor = $coral; $note.Text = "Couldn't add that link: $($_.Exception.Message)" }
