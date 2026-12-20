@@ -39,6 +39,8 @@ Your addon settings (the `WTF` folder) are never touched.
 
 When a new version is out, a **"New version available - click to update"** link appears at the top of the window. Click it and say Yes: it updates itself and reopens. Your addon list, backups and any art you added are kept.
 
+Updates are **signed** (from the first release after 1.0.9): the updater checks each new version against imtehbst's signing key before installing it, so nobody else can slip in a fake update, even by taking over the GitHub page. If a version isn't signed correctly it says **Update refused**, installs nothing and leaves everything as it was.
+
 On version 1.0.2 or older, the link only opens the download page. Download the new ZIP and unzip it **over your old folder** once; after that, updates are one click.
 
 ## Notes
@@ -47,5 +49,38 @@ On version 1.0.2 or older, the link only opens the download page. Download the n
 - WoW Forever only.
 - CurseForge has no free official access for apps like this, so it reads CurseForge's public website data. If CurseForge changes their site, those addons may show "Couldn't check" until this is updated.
 - `Update-Addons.ps1` is a text-only version: `-DryRun` shows what would change, `-Restore` undoes the last update.
+
+## Making a release (imtehbst only)
+
+Releases are signed with a private key that lives only on your PC. Players' updaters (from the first version with this
+code onward) refuse any update that isn't signed with it.
+
+**Once: switch signing on** (in your git clone, in PowerShell):
+
+1. `powershell -ExecutionPolicy Bypass -File tools\Sign-Release.ps1 -NewKey`
+   - It saves the **private key** to `%USERPROFILE%\GrumpySharkSigning\grumpy-shark-release.private.xml` and writes the
+     matching **public key** into `UpdaterCore.ps1`.
+   - **Keep the private key secret.** Never upload, email, or share it, and never copy it into the updater folder or a
+     synced/shared folder. Anyone with it can push updates to every player.
+   - **Back it up** (a USB stick kept somewhere safe). If it's lost you can't sign updates any more, and every player
+     would have to download the ZIP by hand once.
+2. Commit and push the `UpdaterCore.ps1` change (only the public key is in it; the private key is never in the repo).
+
+**Every release:**
+
+1. Bump `VERSION` (for example `1.0.10`), commit and push to `main`.
+2. `powershell -ExecutionPolicy Bypass -File tools\Sign-Release.ps1`
+   It refuses if you have uncommitted changes, builds `release-out\grumpy-shark-updater-<version>.zip` from your
+   commit, signs it (`.zip.sig`), and checks the signature with the same code players run.
+3. On GitHub: **Releases → Draft a new release**, tag `v<version>` (exactly the VERSION, with a `v`) on `main`, and drag
+   **both** files from `release-out` into the release. Publish.
+4. Check the release shows both files. A release without them is refused by players' updaters (nothing breaks; they
+   just stay on their version until you add the files).
+
+**Moving over from 1.0.9:** 1.0.9 has no signature check, so it installs the first signed-capable version from GitHub's
+source zip as before (do the "Once" steps *before* that release, so it already carries your key). From then on, only
+signed releases install. If the key line in `UpdaterCore.ps1` is empty, signing is off and updates work as in 1.0.9.
+
+`tests\Test-Signature.ps1` checks all of this offline with a throwaway key.
 
 MIT licensed. Made by imtehbst.
