@@ -7,7 +7,21 @@
 $ErrorActionPreference = 'Stop'
 $src = Split-Path $PSScriptRoot -Parent
 $onWindows = -not (Test-Path variable:IsWindows) -or $IsWindows   # Windows PowerShell 5.1 has no $IsWindows
-$tempRoot = if ($env:TEMP) { $env:TEMP } else { [IO.Path]::GetTempPath() }
+# %TEMP% can be the 8.3 short form (C:\Users\STYLES~1\...) while the updater resolves the long form, so expand it first.
+function Get-LongPath([string]$p) {
+    $full = [IO.Path]::GetFullPath($p)
+    if (-not $onWindows) { return $full }
+    try {
+        if (-not ('GsuTest.Native' -as [type])) {
+            Add-Type -Namespace GsuTest -Name Native -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] public static extern uint GetLongPathNameW(string s, System.Text.StringBuilder b, uint n);'
+        }
+        $sb = New-Object System.Text.StringBuilder 32768
+        $n = [GsuTest.Native]::GetLongPathNameW($full, $sb, $sb.Capacity)
+        if ($n -gt 0 -and $n -lt $sb.Capacity) { return $sb.ToString() }
+    } catch { }
+    $full
+}
+$tempRoot = Get-LongPath $(if ($env:TEMP) { $env:TEMP } else { [IO.Path]::GetTempPath() })
 $box = Join-Path $tempRoot ('gsu offline ' + [guid]::NewGuid().ToString('N'))
 $app = Join-Path $box 'app'
 New-Item -ItemType Directory $app, (Join-Path $box 'temp dir') | Out-Null
