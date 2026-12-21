@@ -1,6 +1,6 @@
 # Creates the "Grumpy Shark Updater" desktop shortcut. Run via Setup.cmd.
 $here = $PSScriptRoot
-Get-ChildItem $here -Recurse -File | Unblock-File   # clear Windows' "downloaded from the internet" mark
+Get-ChildItem -LiteralPath $here -Recurse -File | Unblock-File   # clear Windows' "downloaded from the internet" mark
 $lnkPath = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Grumpy Shark Updater.lnk'
 $s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnkPath)
 $s.TargetPath = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'

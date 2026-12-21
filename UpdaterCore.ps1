@@ -11,7 +11,7 @@ $script:BackupRoot  = Join-Path $Root 'backups'
 $script:Headers     = @{ 'User-Agent' = 'wow-addon-updater' }
 $script:KeepBackups = 3
 
-$script:AppVersion = (Get-Content (Join-Path $Root 'VERSION') -ErrorAction SilentlyContinue | Select-Object -First 1)
+$script:AppVersion = (Get-Content -LiteralPath (Join-Path $Root 'VERSION') -ErrorAction SilentlyContinue | Select-Object -First 1)
 $script:AppRepo    = 'imtehbst/grumpy-shark-updater'
 
 # True only on the window's own thread (STA with WinForms loaded) - the console and the background worker never pump.
@@ -77,12 +77,12 @@ function Get-Json($url) { $c = New-WebClient; Wait-Task $c.DownloadStringTaskAsy
 
 function Read-Config {
     # First run on a new PC: start with a blank list (addons.json is personal and not in the download).
-    if (-not (Test-Path $ConfigPath)) {
+    if (-not (Test-Path -LiteralPath $ConfigPath)) {
         Write-FileRetry $ConfigPath (@{ addonsPath = ''; flavor = 'forever'; curseforgeGameVersionTypeId = 88568; addons = @() } | ConvertTo-Json)
     }
-    try { $c = Get-Content $ConfigPath -Raw | ConvertFrom-Json }
+    try { $c = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json }
     catch {
-        $bak = if (Test-Path "$ConfigPath.bak") { " A copy from before the last save is in addons.json.bak: rename it to addons.json to get your list back." } else { '' }
+        $bak = if (Test-Path -LiteralPath "$ConfigPath.bak") { " A copy from before the last save is in addons.json.bak: rename it to addons.json to get your list back." } else { '' }
         throw "addons.json is damaged and can't be read ($($_.Exception.Message.Split([char]10)[0].Trim())).$bak"
     }
     $c.addons = @($c.addons | Where-Object { $_ })   # PS 5.1 reads [] as $null
@@ -102,17 +102,17 @@ function Get-AppUpdate {
 # Downloads the release and copies its files over this folder. The release holds only program files, so the
 # player's addons.json, state.json, backups and own art are never touched. A git clone (the developer's copy) is skipped.
 function Install-AppUpdate($u, $dest = $Root) {
-    if (Test-Path (Join-Path $dest '.git')) { throw 'This copy is a git clone - update it with git pull.' }
+    if (Test-Path -LiteralPath (Join-Path $dest '.git')) { throw 'This copy is a git clone - update it with git pull.' }
     $w = New-WorkFolder
     try {
         $zip = Join-Path $w 'app.zip'
         $c = New-WebClient; $null = Wait-Task $c.DownloadFileTaskAsync($u.zip, $zip) $c $zip
         Assert-SafeZip $zip
         [IO.Compression.ZipFile]::ExtractToDirectory($zip, "$w\x")
-        $top = @(Get-ChildItem "$w\x" -Directory)[0]   # GitHub wraps the files in one owner-repo-sha folder
-        if (-not $top -or -not (Test-Path (Join-Path $top.FullName 'UpdaterCore.ps1'))) { throw "That download isn't Grumpy Shark Updater." }
-        Copy-Item (Join-Path $top.FullName '*') $dest -Recurse -Force
-    } finally { Remove-Item $w -Recurse -Force -ErrorAction SilentlyContinue }
+        $top = @(Get-ChildItem -LiteralPath "$w\x" -Directory)[0]   # GitHub wraps the files in one owner-repo-sha folder
+        if (-not $top -or -not (Test-Path -LiteralPath (Join-Path $top.FullName 'UpdaterCore.ps1'))) { throw "That download isn't Grumpy Shark Updater." }
+        Get-ChildItem -LiteralPath $top.FullName -Force | Copy-Item -Destination $dest -Recurse -Force   # each item by its literal path (Copy-Item 'dir\*' reads [ ] in dir as a pattern)
+    } finally { Remove-Item -LiteralPath $w -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 # Looks for <WoW>\_forever_\Interface\AddOns via Battle.net's registry entry, then common install spots.
@@ -127,7 +127,7 @@ function Find-AddonsPath($flavorDir = '_forever_') {
     }
     foreach ($r in $roots | Select-Object -Unique) {
         $a = Join-Path $r "$flavorDir\Interface\AddOns"
-        if (Test-Path $a) { return $a }
+        if (Test-Path -LiteralPath $a) { return $a }
     }
     return $null
 }
@@ -142,14 +142,14 @@ function Write-FileRetry($path, $text) {
 
 function Save-Config($config) {
     # keep the last good list so a bad save or hand edit can be undone by renaming addons.json.bak
-    if (Test-Path $ConfigPath) { Copy-Item $ConfigPath "$ConfigPath.bak" -Force }
+    if (Test-Path -LiteralPath $ConfigPath) { Copy-Item -LiteralPath $ConfigPath -Destination "$ConfigPath.bak" -Force }
     Write-FileRetry $ConfigPath ($config | ConvertTo-Json -Depth 5)
 }
 
 function Read-State {
     $s = @{}
-    if (Test-Path $StatePath) {
-        (Get-Content $StatePath -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $s[$_.Name] = $_.Value }
+    if (Test-Path -LiteralPath $StatePath) {
+        (Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $s[$_.Name] = $_.Value }
     }
     return $s
 }
@@ -157,8 +157,8 @@ function Read-State {
 function Save-State($state) { Write-FileRetry $StatePath ($state | ConvertTo-Json) }
 
 function Get-TocVersion($folder) {
-    if (-not (Test-Path $folder)) { return $null }
-    $lines = Get-ChildItem $folder -Filter *.toc -ErrorAction SilentlyContinue |
+    if (-not (Test-Path -LiteralPath $folder)) { return $null }
+    $lines = Get-ChildItem -LiteralPath $folder -Filter *.toc -ErrorAction SilentlyContinue |
         Select-String -Pattern '^##\s*Version\s*:' | ForEach-Object { $_.Line.Trim() } | Sort-Object -Unique
     if (-not $lines) { return $null }
     return ($lines -join ' | ')
@@ -261,12 +261,12 @@ function Expand-Release($latest, $work) {
     $out = Join-Path $work "$ver~$([IO.Path]::GetFileNameWithoutExtension($name))"
     $zip = "$out.zip"
     # Install moves the unpacked folders out, so an empty cache means "download again".
-    if (-not (Test-Path $out) -or -not (Get-ChildItem $out -Directory)) {
+    if (-not (Test-Path -LiteralPath $out) -or -not (Get-ChildItem -LiteralPath $out -Directory)) {
         $c = New-WebClient; $null = Wait-Task $c.DownloadFileTaskAsync($latest.url, $zip) $c $zip   # its result is an empty value that would join the folder list
         Assert-SafeZip $zip
         [IO.Compression.ZipFile]::ExtractToDirectory($zip, $out)   # 3x faster than Expand-Archive; Assert-SafeZip loaded the assembly
     }
-    $folders = @(Get-ChildItem $out -Directory)
+    $folders = @(Get-ChildItem -LiteralPath $out -Directory)
     if (-not $folders) { throw 'download had no addon folders' }
     return $folders
 }
@@ -316,21 +316,21 @@ function Install-Addon($config, $addon, $latest, $work, $backup) {
             $saved = Join-Path $backup $f.Name
             $step = @{ target = $target; saved = $saved; moved = $false; placing = $false }
             $done += $step
-            if (Test-Path $target) {
+            if (Test-Path -LiteralPath $target) {
                 New-Item -ItemType Directory $backup -Force | Out-Null
-                if (Test-Path $saved) { Remove-Item $saved -Recurse -Force }
-                Move-Item $target $saved -ErrorAction Stop
+                if (Test-Path -LiteralPath $saved) { Remove-Item -LiteralPath $saved -Recurse -Force }
+                Move-Item -LiteralPath $target -Destination $saved -ErrorAction Stop
                 $step.moved = $true
             }
             $step.placing = $true   # only from here on is whatever sits at $target ours to clear
-            Move-Item $f.FullName $target -ErrorAction Stop
+            Move-Item -LiteralPath $f.FullName -Destination $target -ErrorAction Stop
         }
     } catch {
         [array]::Reverse($done)
         foreach ($s in $done) {
             # A failed Move-Item can leave a partial copy at the target, so clear it before the old one goes back.
-            if ($s.placing -and (Test-Path $s.target)) { Remove-Item $s.target -Recurse -Force -ErrorAction SilentlyContinue }
-            if ($s.moved) { Move-Item $s.saved $s.target -ErrorAction SilentlyContinue }
+            if ($s.placing -and (Test-Path -LiteralPath $s.target)) { Remove-Item -LiteralPath $s.target -Recurse -Force -ErrorAction SilentlyContinue }
+            if ($s.moved) { Move-Item -LiteralPath $s.saved -Destination $s.target -ErrorAction SilentlyContinue }
         }
         throw
     }
@@ -341,9 +341,9 @@ function Install-Addon($config, $addon, $latest, $work, $backup) {
     $others = @($config.addons | Where-Object { $_.name -ne $addon.name } | ForEach-Object { $_.folder; $_.folders } | Where-Object { $_ })
     foreach ($old in @($addon.folders | Where-Object { $_ })) {
         $path = Join-Path $config.addonsPath $old
-        if ($new -notcontains $old -and $others -notcontains $old -and (Test-Path $path)) {
+        if ($new -notcontains $old -and $others -notcontains $old -and (Test-Path -LiteralPath $path)) {
             New-Item -ItemType Directory $backup -Force | Out-Null
-            Move-Item $path (Join-Path $backup $old) -Force
+            Move-Item -LiteralPath $path -Destination (Join-Path $backup $old) -Force
         }
     }
     $addon | Add-Member -NotePropertyName folders -NotePropertyValue $new -Force
@@ -352,23 +352,23 @@ function Install-Addon($config, $addon, $latest, $work, $backup) {
 }
 
 function Remove-OldBackups {
-    Get-ChildItem $BackupRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending |
+    Get-ChildItem -LiteralPath $BackupRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending |
         Select-Object -Skip $KeepBackups | Remove-Item -Recurse -Force
 }
 
 # Puts the newest backup's folders back. Returns the folder names restored (empty if no backup).
 function Restore-LastBackup($config) {
-    $last = Get-ChildItem $BackupRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+    $last = Get-ChildItem -LiteralPath $BackupRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
     if (-not $last) { return @() }
     $names = @()
-    foreach ($dir in Get-ChildItem $last.FullName -Directory) {
+    foreach ($dir in Get-ChildItem -LiteralPath $last.FullName -Directory) {
         $target = Join-Path $config.addonsPath $dir.Name
-        if (Test-Path $target) { Remove-Item $target -Recurse -Force }
-        Move-Item $dir.FullName $target
+        if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+        Move-Item -LiteralPath $dir.FullName -Destination $target
         $names += $dir.Name
     }
-    Remove-Item $last.FullName -Recurse -Force
-    Remove-Item $StatePath -ErrorAction SilentlyContinue   # next check re-reads versions from the TOC files
+    Remove-Item -LiteralPath $last.FullName -Recurse -Force
+    Remove-Item -LiteralPath $StatePath -ErrorAction SilentlyContinue   # next check re-reads versions from the TOC files
     # Switch the restored addons' updates off, or the next "Update now" reinstalls the version just undone.
     foreach ($a in $config.addons) {
         if (@(@($a.folder) + @($a.folders) | Where-Object { $_ -and $names -contains $_ }).Count) {
@@ -383,7 +383,7 @@ function Restore-LastBackup($config) {
 
 function Get-TocField($folder, $field) {
     # Prefer the Forever .toc (Questie's plain .toc says "game client not supported").
-    $hit = Get-ChildItem $folder -Filter *.toc -ErrorAction SilentlyContinue |
+    $hit = Get-ChildItem -LiteralPath $folder -Filter *.toc -ErrorAction SilentlyContinue |
         Sort-Object { $_.Name -notmatch 'forever|camelot' } |
         Select-String -Pattern "^##\s*$([regex]::Escape($field))\s*:\s*(.+)$" | Select-Object -First 1
     if ($hit) { return $hit.Matches[0].Groups[1].Value.Trim() }
@@ -402,7 +402,7 @@ function Test-CurseforgeHasFlavor($config, $projectId) {
 function Find-NewAddons($config) {
     $known = @()
     $knownPath = Join-Path $Root 'known-addons.json'
-    if (Test-Path $knownPath) { $known = Get-Content $knownPath -Raw | ConvertFrom-Json; $known = @($known) }   # two steps: PS 5.1 pipes a JSON array as one item
+    if (Test-Path -LiteralPath $knownPath) { $known = Get-Content -LiteralPath $knownPath -Raw | ConvertFrom-Json; $known = @($known) }   # two steps: PS 5.1 pipes a JSON array as one item
 
     $trackedNames = @($config.addons | ForEach-Object { $_.name })
     $trackedIds   = @($config.addons | ForEach-Object { $_.projectId; $_.curseId } | Where-Object { $_ } | ForEach-Object { [string]$_ })
@@ -411,7 +411,8 @@ function Find-NewAddons($config) {
     $wowi = Get-WowiForeverMap $config
 
     $found = [ordered]@{}
-    foreach ($dir in Get-ChildItem $config.addonsPath -Directory) {
+    if (-not $config.addonsPath) { return @() }   # no AddOns folder picked yet (a bare Get-ChildItem would list the current folder instead)
+    foreach ($dir in Get-ChildItem -LiteralPath $config.addonsPath -Directory) {
         if ($trackedDirs -contains $dir.Name) { continue }
         $cid = Get-TocField $dir.FullName 'X-Curse-Project-ID'
         # curseId may be a list: one download can hold folders from several CurseForge projects.
@@ -480,13 +481,13 @@ function New-GithubEntry($config, $link) {
 # folder whose .toc names the project. Empty when it isn't installed yet (the first install records the folder).
 function Find-CurseforgeFolder($config, $id) {
     $knownPath = Join-Path $Root 'known-addons.json'
-    if (Test-Path $knownPath) {
-        $known = Get-Content $knownPath -Raw | ConvertFrom-Json; $known = @($known)
+    if (Test-Path -LiteralPath $knownPath) {
+        $known = Get-Content -LiteralPath $knownPath -Raw | ConvertFrom-Json; $known = @($known)
         $k = $known | Where-Object { [string]$_.projectId -eq [string]$id -or (@($_.curseId) | ForEach-Object { [string]$_ }) -contains [string]$id } | Select-Object -First 1
         if ($k) { return @{ name = $k.name; folder = $k.folder } }
     }
-    if ($config.addonsPath -and (Test-Path $config.addonsPath)) {
-        foreach ($dir in Get-ChildItem $config.addonsPath -Directory | Sort-Object { $_.Name.Length }) {
+    if ($config.addonsPath -and (Test-Path -LiteralPath $config.addonsPath)) {
+        foreach ($dir in Get-ChildItem -LiteralPath $config.addonsPath -Directory | Sort-Object { $_.Name.Length }) {
             if ((Get-TocField $dir.FullName 'X-Curse-Project-ID') -eq [string]$id) {
                 $title = Format-TocTitle (Get-TocField $dir.FullName 'Title')
                 return @{ name = $(if ($title) { $title } else { $dir.Name }); folder = $dir.Name }
@@ -519,19 +520,19 @@ function New-CurseforgeEntry($config, $text) {
 
 function New-WorkFolder {
     # Tidy up folders left behind if the app was ever killed mid-job.
-    Get-ChildItem $env:TEMP -Directory -Filter 'wow-updater-*' -ErrorAction SilentlyContinue |
+    Get-ChildItem -LiteralPath $env:TEMP -Directory -Filter 'wow-updater-*' -ErrorAction SilentlyContinue |
         Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-1) } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     $w = Join-Path $env:TEMP ('wow-updater-' + [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory $w | Out-Null
+    New-Item -ItemType Directory -Path $w | Out-Null
     return $w
 }
 
 # "Check when Windows starts": a shortcut in the Startup folder runs a quiet check that only speaks up when
 # something new is out (Update-Addons.ps1 -Notify). No scheduled task, so it needs no admin rights.
 $script:StartupLink = Join-Path ([Environment]::GetFolderPath('Startup')) 'Grumpy Shark addon check.lnk'
-function Test-StartupCheck { Test-Path $StartupLink }
+function Test-StartupCheck { Test-Path -LiteralPath $StartupLink }
 function Set-StartupCheck([bool]$on) {
-    if (-not $on) { Remove-Item $StartupLink -ErrorAction SilentlyContinue; return }
+    if (-not $on) { Remove-Item -LiteralPath $StartupLink -ErrorAction SilentlyContinue; return }
     $s = (New-Object -ComObject WScript.Shell).CreateShortcut($StartupLink)
     $s.TargetPath = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $s.Arguments = "-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$(Join-Path $Root 'Update-Addons.ps1')`" -Notify"

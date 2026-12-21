@@ -21,7 +21,7 @@ function Show-UpdateNotice($names) {
     Add-Type -AssemblyName System.Windows.Forms, System.Drawing
     $ni = New-Object Windows.Forms.NotifyIcon
     $ico = Join-Path $PSScriptRoot 'art\grumpy-shark.ico'
-    $ni.Icon = if (Test-Path $ico) { New-Object Drawing.Icon($ico) } else { [Drawing.SystemIcons]::Information }
+    $ni.Icon = if (Test-Path -LiteralPath $ico) { New-Object Drawing.Icon($ico) } else { [Drawing.SystemIcons]::Information }
     $n = @($names).Count
     $headline = "$n addon update$(if ($n -ne 1) { 's' }) waiting"
     $ni.Text = "Grumpy Shark: $headline"
@@ -44,7 +44,7 @@ if ($Notify) {
     # Runs hidden at sign-in: wait for the network, check quietly, never show errors (the window shows them).
     Start-Sleep -Seconds $NotifyDelay
     try {
-        if (-not $config.addonsPath -or -not (Test-Path $config.addonsPath) -or -not $config.addons.Count) { return }
+        if (-not $config.addonsPath -or -not (Test-Path -LiteralPath $config.addonsPath) -or -not $config.addons.Count) { return }
         $state = Read-State; $work = New-WorkFolder; $waiting = @()
         try {
             foreach ($addon in $config.addons) {
@@ -52,7 +52,7 @@ if ($Notify) {
                 if ($s.firstSeen) { $state[$addon.name] = $s.latest.version; Save-State $state }
                 if ($s.status -eq 'update' -and -not $addon.hold) { $waiting += $addon.name }
             }
-        } finally { Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue }
+        } finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
         $waiting   # listed when run by hand; nobody sees it at sign-in
         if ($waiting) { Show-UpdateNotice $waiting }
     } catch {}
@@ -68,7 +68,7 @@ if ($Restore) {
     return
 }
 
-if (-not $config.addonsPath -or -not (Test-Path $config.addonsPath)) {
+if (-not $config.addonsPath -or -not (Test-Path -LiteralPath $config.addonsPath)) {
     $found = Find-AddonsPath
     if (-not $found) { Write-Line 'Could not find your WoW Forever AddOns folder. Open the window version once and click Change folder.' Red; return }
     $config | Add-Member -NotePropertyName addonsPath -NotePropertyValue $found -Force; Save-Config $config
@@ -108,7 +108,7 @@ try {
         }
     }
 } finally {
-    Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
 Remove-OldBackups
 
