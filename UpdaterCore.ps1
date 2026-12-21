@@ -149,7 +149,10 @@ function Save-Config($config) {
 function Read-State {
     $s = @{}
     if (Test-Path -LiteralPath $StatePath) {
-        (Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $s[$_.Name] = $_.Value }
+        # A damaged file (power cut mid-save) used to stop the window from opening at all, with no message. It only
+        # remembers versions, so start blank: the next check reads them from the addons' .toc files again.
+        try { (Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $s[$_.Name] = $_.Value } }
+        catch { $s = @{} }
     }
     return $s
 }

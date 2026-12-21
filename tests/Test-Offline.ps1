@@ -195,6 +195,15 @@ try {
     foreach ($e in 'Addon/..hidden.lua', 'Addon/a..b/x.lua', 'Addon/x...lua', 'Addon/.../x.lua', 'Addon/Libs/', 'Addon/sub dir/file name.lua') {
         Check ((Test-Zip 'Addon/Addon.toc', $e) -eq '') "zip guard allows '$e'"
     }
+    # --- state.json damaged (power cut mid-save): start blank instead of refusing to open
+    foreach ($t in '{ "Mine": "1.', '', 'null') {
+        Set-Content -LiteralPath $StatePath $t; $got = $null
+        $msg = Get-Failure { $script:got = Read-State }
+        Check ($msg -eq '' -and $script:got -is [hashtable] -and $script:got.Count -eq 0) "damaged state.json ('$t') reads as blank ($msg)"
+    }
+    Set-Content -LiteralPath $StatePath '{ "Mine": "1.2" }'
+    Check ((Read-State)['Mine'] -eq '1.2') 'a good state.json still reads'
+    Remove-Item -LiteralPath $StatePath
     $bad = Join $box 'traversal.zip'; New-Zip $bad 'Addon/Addon.toc', '../escaped.txt'
     $msg = Get-Failure { Expand-Release @{ version = 'bad'; url = (Get-Url $bad); file = 'bad.zip' } (New-WorkFolder) }
     Check ($msg -like 'download has an unsafe file path:*') 'Expand-Release runs the guard before unpacking'
