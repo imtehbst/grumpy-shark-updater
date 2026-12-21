@@ -492,6 +492,12 @@ $newVer.add_LinkClicked({
     Set-Busy $true "Fetching version $($u.version)..."
     try { Invoke-Background { param($u) Install-AppUpdate $u } @(,$u) }
     catch {
+        # A refused (unsigned or tampered) update: say so, and don't send the player to download it by hand.
+        if ($_.Exception -is [Security.SecurityException] -or $_.Exception.Message -like '*was NOT installed*') {
+            Set-Busy $false "Didn't update - it wasn't signed by imtehbst."
+            $status.ForeColor = $coral; $newVer.Visible = $false
+            [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Update refused', 'OK', 'Warning'); return
+        }
         Set-Busy $false "Couldn't update: $($_.Exception.Message) Opening the download page instead."
         $status.ForeColor = $coral; Start-Process $u.url; return
     }

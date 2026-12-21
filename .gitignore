@@ -10,3 +10,9 @@ preview*.png
 art/*
 !art/grumpy-shark.ico
 !art/icon.png
+
+# Release signing: the private key never goes in this folder (tools\Sign-Release.ps1 keeps it in your user folder)
+*.private.xml
+*.pfx
+*.pem
+release-out/

@@ -18,7 +18,14 @@ try {
 
     . "$box\UpdaterCore.ps1"
     $u = Get-AppUpdate
-    Assert ($u -and $u.zip) "a 1.0.0 copy sees release $($u.version)"
+    Assert ($u -and $u.version) "a 1.0.0 copy sees release $($u.version)"
+    if ($AppSigningKey -and -not $u.sig) {
+        # signing is on but the latest release has no signature files: it must be refused with nothing changed
+        try { Install-AppUpdate $u $box; $refused = $false } catch [Security.SecurityException] { $refused = $true }
+        Assert $refused "unsigned release $($u.version) is refused (sign it with tools\Sign-Release.ps1 to test installing)"
+        Assert ((Get-Content "$box\addons.json" -Raw) -eq $before -and (Get-Content "$box\VERSION" -Raw).Trim() -eq '1.0.0') 'nothing changed'
+        'ALL OK'; return
+    }
     Install-AppUpdate $u $box
     Assert ((Get-Content "$box\VERSION" -Raw).Trim() -eq $u.version) "VERSION now says $($u.version)"
     Assert (Test-Path "$box\art\grumpy-shark.ico") 'program art arrived'

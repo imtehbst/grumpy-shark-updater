@@ -89,28 +89,84 @@ function Read-Config {
     return $c
 }
 
-# Returns @{ version; url; zip } when GitHub has a newer Grumpy Shark Updater release, else $null. Never throws.
+# Release signing. When this holds imtehbst's public key, the updater installs only releases whose zip is signed
+# with the matching private key, which never leaves imtehbst's PC (tools\Sign-Release.ps1). So even someone who took
+# over the GitHub account or a release couldn't push a fake update to players: it's refused and nothing changes.
+# Empty = signing not switched on yet: updates come from GitHub's source zip with no signature check, as in 1.0.9.
+# tools\Sign-Release.ps1 -NewKey fills in the line below. Changing it by hand locks out future updates.
+$script:AppSigningKey = ''
+$script:AppAssetName  = 'grumpy-shark-updater-{0}.zip'   # {0} = version; the signature is the same name + .sig
+
+# Returns @{ version; url; zip; sig } when GitHub has a newer Grumpy Shark Updater release, else $null. Never throws.
+# With signing on, zip and sig are the release's uploaded files (sig is $null if the release has none).
 function Get-AppUpdate {
     try {
         $rel = Get-Json "https://api.github.com/repos/$AppRepo/releases/latest"
         $latest = $rel.tag_name -replace '^v', ''
-        if ($AppVersion -and [version]$latest -gt [version]$AppVersion) { return @{ version = $latest; url = $rel.html_url; zip = $rel.zipball_url } }
+        if ($AppVersion -and [version]$latest -gt [version]$AppVersion) {
+            $u = @{ version = $latest; url = $rel.html_url; zip = $rel.zipball_url; sig = $null }
+            if ($AppSigningKey) {
+                $name = $AppAssetName -f $latest
+                $u.zip = @($rel.assets | Where-Object { $_.name -eq $name } | ForEach-Object { $_.browser_download_url })[0]
+                $u.sig = @($rel.assets | Where-Object { $_.name -eq "$name.sig" } | ForEach-Object { $_.browser_download_url })[0]
+            }
+            return $u
+        }
     } catch {}
     return $null
 }
 
+# The exact text a release signature covers: the version it claims and the zip's SHA-256. Tying in the version
+# stops an old signed release from being passed off as a newer one.
+function Get-ReleaseStatement([string]$version, [string]$zipPath) {
+    $s = [IO.File]::OpenRead($zipPath)
+    try { $hash = -join ([Security.Cryptography.SHA256]::Create().ComputeHash($s) | ForEach-Object { $_.ToString('x2') }) }
+    finally { $s.Dispose() }
+    return "grumpy-shark-updater release`nversion: $version`nsha256: $hash`n"
+}
+
+# True only if $sigText (base64 RSA-SHA256, as written by tools\Sign-Release.ps1) signs this zip as this version.
+function Test-ReleaseSignature([string]$zipPath, [string]$version, [string]$sigText, [string]$keyXml = $AppSigningKey) {
+    if (-not $keyXml -or -not $sigText -or $sigText.Length -gt 4096) { return $false }
+    try { $sig = [Convert]::FromBase64String($sigText.Trim()) } catch { return $false }
+    $rsa = New-Object Security.Cryptography.RSACryptoServiceProvider
+    try {
+        $rsa.PersistKeyInCsp = $false
+        $rsa.FromXmlString($keyXml)
+        $data = [Text.Encoding]::UTF8.GetBytes((Get-ReleaseStatement $version $zipPath))
+        return $rsa.VerifyData($data, 'SHA256', $sig)
+    } catch { return $false }
+    finally { $rsa.Dispose() }
+}
+
+# A refused update: the window shows this and does NOT open the download page (it may be the fake).
+function New-UnsignedUpdateError([string]$why) {
+    New-Object Security.SecurityException "$why so it was NOT installed. Nothing was changed - keep using this version and let imtehbst know."
+}
+
 # Downloads the release and copies its files over this folder. The release holds only program files, so the
 # player's addons.json, state.json, backups and own art are never touched. A git clone (the developer's copy) is skipped.
+# With signing on, every check happens before anything is copied, so a refused update changes nothing.
 function Install-AppUpdate($u, $dest = $Root) {
     if (Test-Path (Join-Path $dest '.git')) { throw 'This copy is a git clone - update it with git pull.' }
+    if ($AppSigningKey -and -not ($u.zip -and $u.sig)) { throw (New-UnsignedUpdateError "Version $($u.version) isn't signed by imtehbst,") }
     $w = New-WorkFolder
     try {
         $zip = Join-Path $w 'app.zip'
         $c = New-WebClient; $null = Wait-Task $c.DownloadFileTaskAsync($u.zip, $zip) $c $zip
+        if ($AppSigningKey) {
+            $c = New-WebClient; $sigText = Wait-Task $c.DownloadStringTaskAsync($u.sig) $c
+            if (-not (Test-ReleaseSignature $zip $u.version $sigText)) { throw (New-UnsignedUpdateError "The download for version $($u.version) doesn't match imtehbst's signature,") }
+        }
         Assert-SafeZip $zip
-        [IO.Compression.ZipFile]::ExtractToDirectory($zip, "$w\x")
-        $top = @(Get-ChildItem "$w\x" -Directory)[0]   # GitHub wraps the files in one owner-repo-sha folder
+        $x = Join-Path $w 'x'
+        [IO.Compression.ZipFile]::ExtractToDirectory($zip, $x)
+        $top = @(Get-ChildItem $x -Directory)[0]   # GitHub wraps the files in one owner-repo-sha folder
         if (-not $top -or -not (Test-Path (Join-Path $top.FullName 'UpdaterCore.ps1'))) { throw "That download isn't Grumpy Shark Updater." }
+        if ($AppSigningKey) {
+            $v = Get-Content (Join-Path $top.FullName 'VERSION') -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ("$v".Trim() -ne $u.version) { throw (New-UnsignedUpdateError "The download says it's version '$v', not $($u.version),") }
+        }
         Copy-Item (Join-Path $top.FullName '*') $dest -Recurse -Force
     } finally { Remove-Item $w -Recurse -Force -ErrorAction SilentlyContinue }
 }
