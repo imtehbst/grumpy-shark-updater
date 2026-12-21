@@ -1,0 +1,196 @@
+# Self-check (offline): version comparison, path helpers and the zip path-traversal guard.
+# Works in a throwaway folder whose path has spaces in it - never touches the real AddOns, addons.json or TEMP.
+# Run: powershell -ExecutionPolicy Bypass -File tests\Test-Offline.ps1
+# Also runs under PowerShell 7 on Linux/macOS: there the throwaway copy of UpdaterCore.ps1 gets two small
+# Windows-only lines swapped (the Startup folder and one "\x" path); the real file is never changed.
+# "known" lines are bugs found by these tests that are not fixed yet: they print but don't fail the run.
+$ErrorActionPreference = 'Stop'
+$src = Split-Path $PSScriptRoot -Parent
+$onWindows = -not (Test-Path variable:IsWindows) -or $IsWindows   # Windows PowerShell 5.1 has no $IsWindows
+$tempRoot = if ($env:TEMP) { $env:TEMP } else { [IO.Path]::GetTempPath() }
+$box = Join-Path $tempRoot ('gsu offline ' + [guid]::NewGuid().ToString('N'))
+$app = Join-Path $box 'app'
+New-Item -ItemType Directory $app, (Join-Path $box 'temp dir') | Out-Null
+$fail = 0; $known = 0
+function Check($ok, $what) { if ($ok) { "ok    $what" } else { "FAIL  $what"; $script:fail++ } }
+function Known($ok, $what) { if ($ok) { "ok    $what (known bug is fixed now: move this to Check)" } else { "known $what"; $script:known++ } }
+function Get-Failure([scriptblock]$b) { try { & $b | Out-Null; '' } catch { $_.Exception.Message } }
+function Join { $p = $args[0]; foreach ($x in @($args | Select-Object -Skip 1)) { $p = Join-Path $p $x }; $p }   # Join-Path takes only two parts in 5.1
+
+$core = Get-Content (Join-Path $src 'UpdaterCore.ps1') -Raw
+if (-not $onWindows) {
+    $core = $core.Replace('"$w\x"', '"$w/x"').Replace("[Environment]::GetFolderPath('Startup')", "'$box'")
+}
+Set-Content -LiteralPath (Join-Path $app 'UpdaterCore.ps1') $core
+Set-Content -LiteralPath (Join-Path $app 'VERSION') '1.0.9'
+$oldTemp = $env:TEMP
+$env:TEMP = Join-Path $box 'temp dir'   # New-WorkFolder makes (and tidies) its folders here, not in the real TEMP
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+function New-Zip($path, [string[]]$entries) {
+    $z = [IO.Compression.ZipFile]::Open($path, 'Create')
+    foreach ($e in $entries) { $w = New-Object IO.StreamWriter($z.CreateEntry($e).Open()); $w.Write('## Version: new'); $w.Dispose() }
+    $z.Dispose()
+}
+function New-Toc($dir, $text) { New-Item -ItemType Directory $dir -Force | Out-Null; Set-Content -LiteralPath (Join-Path $dir ((Split-Path $dir -Leaf) + '.toc')) $text }
+function Get-Url($file) { (New-Object Uri $file).AbsoluteUri }   # file:// link, so "downloads" stay on this PC
+
+try {
+    . (Join-Path $app 'UpdaterCore.ps1')
+    Check ($AppVersion -eq '1.0.9') "VERSION file is read ($AppVersion)"
+
+    # ---------- version comparison: the "New version available" link ----------
+    function Get-Json($url) { [pscustomobject]@{ tag_name = $script:tag; html_url = 'https://example.invalid/r'; zipball_url = 'https://example.invalid/z' } }
+    function Offer($tag) { $script:tag = $tag; $u = Get-AppUpdate; if ($u) { $u.version } else { '' } }
+    Check ((Offer 'v1.0.10') -eq '1.0.10') '1.0.10 is newer than 1.0.9 (compared as numbers, not text)'
+    Check ((Offer '1.0.10') -eq '1.0.10') 'a tag without the v works too'
+    Check ((Offer 'V1.0.10') -eq '1.0.10') 'a capital V is stripped as well'
+    Check ((Offer 'v1.1') -eq '1.1') 'a two-part tag (v1.1) counts as newer than 1.0.9'
+    Check ((Offer 'v2.0.0') -eq '2.0.0') 'a major version bump is offered'
+    Check ((Offer 'v1.0.9') -eq '') 'the same version is not offered'
+    Check ((Offer 'v1.0.8') -eq '') 'an older release is never offered (no downgrade)'
+    Check ((Offer 'v1.0.10-beta') -eq '') 'a pre-release style tag is not offered (fails closed)'
+    Check ((Offer 'v2') -eq '') 'a one-number tag (v2) cannot be read as a version and is not offered (fails closed)'
+    Check ((Offer 'latest') -eq '') 'a tag that is not a version is not offered'
+    Check ((Offer '') -eq '') 'a release with no tag is not offered'
+    function Get-Json($url) { throw [Net.WebException]'offline' }
+    Check ((Offer 'v9.9.9') -eq '') 'no internet: no offer and no error'
+    function Get-Json($url) { [pscustomobject]@{ tag_name = $script:tag; html_url = 'h'; zipball_url = 'z' } }
+    $script:AppVersion = '1.0.10'
+    Check ((Offer 'v1.0.9') -eq '') '1.0.9 is older than 1.0.10'
+    Check ((Offer 'v1.0.11') -eq '1.0.11') '1.0.11 is newer than 1.0.10'
+    $script:AppVersion = ''
+    Check ((Offer 'v9.9.9') -eq '') 'no VERSION file: never offers an update'
+    $script:AppVersion = '1.0.9'
+
+    # addon versions: any change from what was installed counts as an update (sites don't all use numbers)
+    $cfg = [pscustomobject]@{ addonsPath = (Join $box 'none'); flavor = 'forever'; addons = @() }
+    $addon = [pscustomobject]@{ name = 'A'; source = 'github'; repo = 'x/y' }
+    function Get-Latest($config, $addon) { @{ version = $script:latestVer; url = 'https://example.invalid/a.zip'; file = 'a.zip' } }
+    function Status($installed, $latest) { $script:latestVer = $latest; (Get-AddonStatus $cfg $addon @{ A = $installed } $box).status }
+    Check ((Status 'v1.0.9' 'v1.0.10') -eq 'update') 'addon v1.0.9 -> v1.0.10 is an update'
+    Check ((Status 'v1.0.10' 'v1.0.10') -eq 'current') 'addon on the same version is current'
+    Check ((Status 'Plater-v664' 'Plater-v665') -eq 'update') 'addon with a name in its version is an update'
+    Check ((Status 'v1.0.10' 'v1.0.9') -eq 'update') 'an author pulling a release back is offered too (any change counts)'
+    function Get-Latest($config, $addon) { throw 'site down' }
+    $r = Get-AddonStatus $cfg $addon @{ A = 'v1' } $box
+    Check ($r.status -eq 'error' -and $r.message -eq 'site down') 'a site error becomes an error row, not a crash'
+
+    # the window's version text: Format-Version lives in Addon-Updater.ps1, which builds the window when run,
+    # so only that one function is lifted out of it
+    $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $src 'Addon-Updater.ps1'), [ref]$null, [ref]$null)
+    $fv = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Format-Version' }, $true)
+    . ([scriptblock]::Create($fv.Extent.Text))
+    Check ((Format-Version 'Plater-v664') -eq 'v664') 'Format-Version: Plater-v664 -> v664'
+    Check ((Format-Version 'bundle/v12.11.1+v1.1.3') -eq 'v12.11.1+v1.1.3') 'Format-Version: bundle/v12.11.1+v1.1.3 -> v12.11.1+v1.1.3'
+    Check ((Format-Version 'DungeonJournal2.1.0') -eq '2.1.0') 'Format-Version: DungeonJournal2.1.0 -> 2.1.0'
+    Check ((Format-Version 'v1.0.10') -eq 'v1.0.10' -and (Format-Version '1.0.10') -eq '1.0.10') 'Format-Version leaves plain versions alone'
+    Check ((Format-Version 'Questie-v9.5.1-forever') -eq 'v9.5.1-forever') 'Format-Version keeps a pre-release/flavor suffix'
+    Check ((Format-Version 'r123') -eq 'r123') 'Format-Version keeps an r-number'
+    Check (-not (Format-Version '') -and -not (Format-Version $null)) 'Format-Version: empty stays empty'
+
+    # ---------- path helpers ----------
+    Check ($null -eq (Get-TocVersion (Join $box 'no such folder'))) 'Get-TocVersion: missing folder -> nothing'
+    Check ($null -eq (Get-TocField (Join $box 'no such folder') 'Title')) 'Get-TocField: missing folder -> nothing'
+    Check ((Read-State).Count -eq 0) 'Read-State: no state.json -> empty'
+    Check (@(Restore-LastBackup $cfg).Count -eq 0) 'Undo with no backups folder -> nothing restored, no error'
+    Check ((Get-Failure { Remove-OldBackups }) -eq '') 'Remove-OldBackups with no backups folder -> no error'
+    Check ($null -eq (Find-AddonsPath ('_nothing_' + [guid]::NewGuid().ToString('N')))) 'Find-AddonsPath: no WoW folder -> nothing (no error)'
+    $c = Read-Config
+    Check ((Test-Path -LiteralPath $ConfigPath) -and $c.addons.Count -eq 0 -and $c.flavor -eq 'forever') 'Read-Config: first run makes a blank addons.json'
+    Save-Config $c; Save-Config $c
+    Check (Test-Path -LiteralPath "$ConfigPath.bak") 'Save-Config keeps addons.json.bak'
+
+    $toc = Join $box 'WoW' '_forever_' 'Interface' 'AddOns' 'Spaced Addon'
+    New-Toc $toc "## Title: |cff308530Spaced|r Addon`n## Version: 1.2.3"
+    Check ((Get-TocVersion $toc) -eq '## Version: 1.2.3') 'Get-TocVersion reads a folder with spaces'
+    Check ((Get-TocVersion ($toc + [IO.Path]::DirectorySeparatorChar)) -eq '## Version: 1.2.3') 'Get-TocVersion: trailing slash on the folder is fine'
+    Check ((Format-TocTitle (Get-TocField $toc 'Title')) -eq 'Spaced Addon') 'Get-TocField + Format-TocTitle strip colour codes'
+
+    # Expand-Release: the file name and version come from a website, so they must not steer where files go
+    $zip = Join $box 'dl.zip'; New-Zip $zip 'Good/Good.toc'
+    $work = New-WorkFolder
+    Check ($work.StartsWith((Join-Path $box 'temp dir'))) 'New-WorkFolder uses TEMP (a folder with spaces here)'
+    $evil = @{ version = 'v1/../../..'; url = (Get-Url $zip); file = '../../outside.zip' }
+    $f = @(Expand-Release $evil $work)
+    $root = (Resolve-Path -LiteralPath $work).Path
+    Check ($f.Count -eq 1 -and $f[0].FullName.StartsWith($root)) "Expand-Release: ../ in the file name and version stays inside the work folder ($(Split-Path (Split-Path $f[0].FullName -Parent) -Leaf))"
+    Check (-not (Test-Path -LiteralPath (Join (Split-Path $box -Parent) 'outside.zip')) -and -not (Test-Path -LiteralPath (Join $box 'outside.zip'))) 'nothing was written outside the work folder'
+    # (PowerShell 7 on Linux can't Get-Item a file whose name starts with "..", so there this may be refused instead)
+    $script:f2 = @()
+    $msg = Get-Failure { $script:f2 = @(Expand-Release @{ version = '..'; url = (Get-Url $zip); file = '..' } $work) }
+    Check (($msg -and -not $f2) -or ($f2.Count -eq 1 -and $f2[0].FullName.StartsWith($root))) 'Expand-Release: a file name and version of just ".." stays inside too (or is refused)'
+    Check (-not (Get-ChildItem -LiteralPath (Join-Path $box 'temp dir') | Where-Object { $_.Name -notlike 'wow-updater-*' })) 'nothing landed next to the work folder'
+    Remove-Item -LiteralPath $zip
+    $again = @(Expand-Release $evil $work)
+    Check ($again.Count -eq 1) 'Expand-Release reuses what it already unpacked (no second download)'
+    $emptyZip = Join $box 'empty.zip'; New-Zip $emptyZip 'readme.txt'
+    Check ((Get-Failure { Expand-Release @{ version = 'e'; url = (Get-Url $emptyZip); file = 'e.zip' } $work }) -eq 'download had no addon folders') 'a zip with no folders gives a clear error'
+    $html = Join $box 'error-page.zip'; Set-Content -LiteralPath $html '<html>rate limited</html>'
+    Check ((Get-Failure { Expand-Release @{ version = 'h'; url = (Get-Url $html); file = 'h.zip' } $work }) -ne '') 'a download that is not a zip (an error page) is refused'
+
+    # Install-Addon into AddOns folders with spaces, a trailing slash, and one that is missing
+    $zip = Join $box 'release.zip'; New-Zip $zip 'MyAddon/MyAddon.toc'
+    $latest = @{ version = 'v2'; url = (Get-Url $zip); file = 'release.zip' }
+    $n = 0
+    foreach ($case in @(
+            @{ what = 'AddOns path with spaces'; path = (Join $box 'World of Warcraft' '_forever_' 'Interface' 'AddOns') },
+            @{ what = 'AddOns path with a trailing slash'; path = (Join $box 'WoW2' 'AddOns') + [IO.Path]::DirectorySeparatorChar })) {
+        $ap = $case.path; $n++
+        New-Toc (Join-Path $ap 'MyAddon') '## Version: old'
+        $a = [pscustomobject]@{ name = 'MyAddon'; source = 'github'; folder = 'MyAddon'; hold = $false }
+        $cf = [pscustomobject]@{ addonsPath = $ap; flavor = 'forever'; addons = @($a) }
+        $bk = Join $box 'backups' "case $n"
+        $names = @(Install-Addon $cf $a $latest (New-WorkFolder) $bk)
+        Check ($names -contains 'MyAddon' -and (Get-TocVersion (Join-Path $ap 'MyAddon')) -eq '## Version: new') "$($case.what): new version installed"
+        Check ((Get-TocVersion (Join $bk 'MyAddon')) -eq '## Version: old') "$($case.what): old version kept in the backup"
+        Check (-not (Test-Path -LiteralPath (Join $ap 'MyAddon' 'MyAddon'))) "$($case.what): not nested inside the old folder"
+    }
+    $gone = Join $box 'no WoW here' 'AddOns'
+    $a = [pscustomobject]@{ name = 'MyAddon'; source = 'github'; folder = 'MyAddon'; hold = $false }
+    $msg = Get-Failure { Install-Addon ([pscustomobject]@{ addonsPath = $gone; flavor = 'forever'; addons = @($a) }) $a $latest (New-WorkFolder) (Join $box 'backups' 'gone') }
+    Check ($msg -ne '' -and -not (Test-Path -LiteralPath $gone)) 'missing AddOns folder: install refuses and creates nothing'
+
+    # [ ] in a path: PowerShell reads them as wildcards unless -LiteralPath is used
+    $sq = Join $box 'Games [SSD]' 'AddOns'
+    New-Toc (Join-Path $sq 'MyAddon') '## Version: old'
+    $a = [pscustomobject]@{ name = 'MyAddon'; source = 'github'; folder = 'MyAddon'; hold = $false }
+    $cf = [pscustomobject]@{ addonsPath = $sq; flavor = 'forever'; addons = @($a) }
+    try { Install-Addon $cf $a $latest (New-WorkFolder) (Join $box 'backups' 'sq') | Out-Null } catch { "      (it threw: $($_.Exception.Message))" }   # judged by what it left behind, below
+    $ok = (-not (Test-Path -LiteralPath (Join $sq 'MyAddon' 'MyAddon'))) -and ((Get-Content -LiteralPath (Join $sq 'MyAddon' 'MyAddon.toc')) -match 'new')
+    Known $ok 'AddOns path with [ ] in it must update normally (today the new folder lands inside the old one and the old version stays)'
+    # a release folder with [ ] in its name is read as a pattern too, so it can catch a different addon's folder
+    $wild = Join $box 'Wild' 'AddOns'
+    New-Toc (Join-Path $wild 'MyAddon') '## Version: someone else'
+    $wzip = Join $box 'wild.zip'; New-Zip $wzip '[MX]yAddon/[MX]yAddon.toc'
+    $a = [pscustomobject]@{ name = 'Odd'; source = 'github'; folder = '[MX]yAddon'; hold = $false }
+    $cf = [pscustomobject]@{ addonsPath = $wild; flavor = 'forever'; addons = @($a) }
+    try { Install-Addon $cf $a @{ version = 'w1'; url = (Get-Url $wzip); file = 'wild.zip' } (New-WorkFolder) (Join $box 'backups' 'wild') | Out-Null } catch { "      (it threw: $($_.Exception.Message))" }
+    Known ((Get-Content -LiteralPath (Join $wild 'MyAddon' 'MyAddon.toc') -ErrorAction SilentlyContinue) -match 'someone else') 'a release folder named "[MX]yAddon" must not touch the separate MyAddon folder (today MyAddon is moved into the backup)'
+    $sqApp = Join $box 'Updater [copy]'
+    New-Item -ItemType Directory $sqApp | Out-Null
+    $saved = $ConfigPath; $script:ConfigPath = Join-Path $sqApp 'addons.json'
+    $msg = Get-Failure { Read-Config }
+    $script:ConfigPath = $saved
+    Known ($msg -eq '') "updater unzipped into a folder with [ ] in its name: Read-Config says addons.json is damaged on first run"
+
+    # ---------- zip path-traversal guard ----------
+    $n = 0
+    function Test-Zip([string[]]$entries) { $script:n++; $p = Join-Path $box "guard$script:n.zip"; New-Zip $p $entries; Get-Failure { Assert-SafeZip $p } }
+    foreach ($e in '../evil.txt', '..\evil.txt', 'Addon/../../evil.txt', 'Addon\..\..\evil.txt', 'Addon/..', '..',
+                   '/etc/evil', '\Windows\evil.dll', 'C:\Windows\evil.dll', 'c:evil.txt', 'C:/evil.txt', '\\server\share\evil.txt', 'Addon/./../../evil.txt') {
+        Check ((Test-Zip 'Addon/Addon.toc', $e) -like 'download has an unsafe file path:*') "zip guard refuses '$e'"
+    }
+    foreach ($e in 'Addon/..hidden.lua', 'Addon/a..b/x.lua', 'Addon/x...lua', 'Addon/.../x.lua', 'Addon/Libs/', 'Addon/sub dir/file name.lua') {
+        Check ((Test-Zip 'Addon/Addon.toc', $e) -eq '') "zip guard allows '$e'"
+    }
+    $bad = Join $box 'traversal.zip'; New-Zip $bad 'Addon/Addon.toc', '../escaped.txt'
+    $msg = Get-Failure { Expand-Release @{ version = 'bad'; url = (Get-Url $bad); file = 'bad.zip' } (New-WorkFolder) }
+    Check ($msg -like 'download has an unsafe file path:*') 'Expand-Release runs the guard before unpacking'
+    Check (-not (Get-ChildItem -LiteralPath (Join-Path $box 'temp dir') -Recurse -Filter 'escaped.txt')) 'nothing from the bad zip was unpacked'
+} finally {
+    $env:TEMP = $oldTemp
+    Remove-Item -LiteralPath $box -Recurse -Force -ErrorAction SilentlyContinue
+}
+if ($known) { "$known known bug(s) - see the 'known' lines" }
+if ($fail) { "$fail FAILED"; exit 1 } else { 'ALL OK' }
