@@ -158,7 +158,8 @@ try {
     $cf = [pscustomobject]@{ addonsPath = $sq; flavor = 'forever'; addons = @($a) }
     try { Install-Addon $cf $a $latest (New-WorkFolder) (Join $box 'backups' 'sq') | Out-Null } catch { "      (it threw: $($_.Exception.Message))" }   # judged by what it left behind, below
     $ok = (-not (Test-Path -LiteralPath (Join $sq 'MyAddon' 'MyAddon'))) -and ((Get-Content -LiteralPath (Join $sq 'MyAddon' 'MyAddon.toc')) -match 'new')
-    Known $ok 'AddOns path with [ ] in it must update normally (today the new folder lands inside the old one and the old version stays)'
+    Check $ok 'AddOns path with [ ] in it updates normally (new version in place, not nested inside the old folder)'
+    Check ((Get-Content -LiteralPath (Join $box 'backups' 'sq' 'MyAddon' 'MyAddon.toc') -ErrorAction SilentlyContinue) -match 'old') 'AddOns path with [ ] in it: old version kept in the backup'
     # a release folder with [ ] in its name is read as a pattern too, so it can catch a different addon's folder
     $wild = Join $box 'Wild' 'AddOns'
     New-Toc (Join-Path $wild 'MyAddon') '## Version: someone else'
@@ -166,13 +167,23 @@ try {
     $a = [pscustomobject]@{ name = 'Odd'; source = 'github'; folder = '[MX]yAddon'; hold = $false }
     $cf = [pscustomobject]@{ addonsPath = $wild; flavor = 'forever'; addons = @($a) }
     try { Install-Addon $cf $a @{ version = 'w1'; url = (Get-Url $wzip); file = 'wild.zip' } (New-WorkFolder) (Join $box 'backups' 'wild') | Out-Null } catch { "      (it threw: $($_.Exception.Message))" }
-    Known ((Get-Content -LiteralPath (Join $wild 'MyAddon' 'MyAddon.toc') -ErrorAction SilentlyContinue) -match 'someone else') 'a release folder named "[MX]yAddon" must not touch the separate MyAddon folder (today MyAddon is moved into the backup)'
+    Check ((Get-Content -LiteralPath (Join $wild 'MyAddon' 'MyAddon.toc') -ErrorAction SilentlyContinue) -match 'someone else') 'a release folder named "[MX]yAddon" does not touch the separate MyAddon folder'
+    Check ((Get-Content -LiteralPath (Join $wild '[MX]yAddon' '[MX]yAddon.toc') -ErrorAction SilentlyContinue) -match 'new') 'the "[MX]yAddon" folder itself is installed'
     $sqApp = Join $box 'Updater [copy]'
     New-Item -ItemType Directory $sqApp | Out-Null
     $saved = $ConfigPath; $script:ConfigPath = Join-Path $sqApp 'addons.json'
     $msg = Get-Failure { Read-Config }
     $script:ConfigPath = $saved
-    Known ($msg -eq '') "updater unzipped into a folder with [ ] in its name: Read-Config says addons.json is damaged on first run"
+    Check ($msg -eq '') "updater unzipped into a folder with [ ] in its name: Read-Config works on first run ($msg)"
+    # ...and updating itself there: the new files land in that folder, the player's own files stay
+    Set-Content -LiteralPath (Join-Path $sqApp 'VERSION') '1.0.0'
+    Set-Content -LiteralPath (Join-Path $sqApp 'addons.json') '{"addons":[{"name":"Mine"}]}'
+    $appZip = Join $box 'app-release.zip'; New-Zip $appZip 'owner-repo-abc/UpdaterCore.ps1', 'owner-repo-abc/VERSION', 'owner-repo-abc/art/icon.png'
+    $msg = Get-Failure { Install-AppUpdate @{ version = '9.9.9'; url = 'h'; zip = (Get-Url $appZip) } $sqApp }
+    Check ($msg -eq '' -and (Get-Content -LiteralPath (Join-Path $sqApp 'VERSION')) -match 'new' -and (Test-Path -LiteralPath (Join $sqApp 'art' 'icon.png'))) "updater in a folder with [ ] in its name updates itself ($msg)"
+    Check ((Get-Content -LiteralPath (Join-Path $sqApp 'addons.json') -Raw) -match 'Mine') 'self-update there leaves addons.json alone'
+    New-Item -ItemType Directory (Join-Path $sqApp '.git') | Out-Null
+    Check ((Get-Failure { Install-AppUpdate @{ version = '9.9.9'; url = 'h'; zip = (Get-Url $appZip) } $sqApp }) -like '*git clone*') 'a git clone in a folder with [ ] is still spotted and left alone'
 
     # ---------- zip path-traversal guard ----------
     $n = 0

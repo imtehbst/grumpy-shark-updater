@@ -45,7 +45,7 @@ $form.BackColor = $sea
 $form.ForeColor = $foam
 $form.Font = $font
 $iconFile = Join-Path $art 'grumpy-shark.ico'
-if (Test-Path $iconFile) { $form.Icon = New-Object Drawing.Icon($iconFile) }
+if (Test-Path -LiteralPath $iconFile) { $form.Icon = New-Object Drawing.Icon($iconFile) }
 
 # ---------- header: ocean picture + grumpy mascot ----------
 $header = New-Object Windows.Forms.Panel
@@ -70,7 +70,7 @@ $mascot.Location = New-Object Drawing.Point(14, 8)
 $mascot.SizeMode = 'Zoom'
 $mascot.BackColor = [Drawing.Color]::Transparent
 $pngFile = Join-Path $art 'icon.png'
-if (Test-Path $pngFile) { $mascot.Image = [Drawing.Image]::FromFile($pngFile) }
+if (Test-Path -LiteralPath $pngFile) { $mascot.Image = [Drawing.Image]::FromFile($pngFile) }
 $header.Controls.Add($mascot)
 
 $title = New-Object Windows.Forms.Label
@@ -226,7 +226,7 @@ $form.Controls.Add($header)
 function Format-Version($v) { if (-not $v) { return $v }; return ($v -replace '^[^\d]*?(?=[vr]?\d)', '') }
 
 function Show-Folder {
-    $ok = $config.addonsPath -and (Test-Path $config.addonsPath)
+    $ok = $config.addonsPath -and (Test-Path -LiteralPath $config.addonsPath)
     $folderLbl.Text = if ($ok) { "AddOns folder:  $($config.addonsPath)" } else { 'AddOns folder not found - click Change folder' }
     $folderLbl.ForeColor = if ($ok) { $muted } else { $coral }
     return $ok
@@ -436,7 +436,7 @@ function Show-FindDialog {
 }
 
 # ---------- first run: find the AddOns folder ----------
-if (-not $config.addonsPath -or -not (Test-Path $config.addonsPath)) {
+if (-not $config.addonsPath -or -not (Test-Path -LiteralPath $config.addonsPath)) {
     $found = Find-AddonsPath
     if ($found) { Set-AddonsPath $found }
 }
@@ -465,12 +465,12 @@ $btnFolder.add_Click({
     if ($script:busy) { return }
     $dlg = New-Object Windows.Forms.FolderBrowserDialog
     $dlg.Description = 'Pick your WoW AddOns folder (World of Warcraft\_forever_\Interface\AddOns)'
-    if ($config.addonsPath -and (Test-Path $config.addonsPath)) { $dlg.SelectedPath = $config.addonsPath }
+    if ($config.addonsPath -and (Test-Path -LiteralPath $config.addonsPath)) { $dlg.SelectedPath = $config.addonsPath }
     if ($dlg.ShowDialog() -ne 'OK') { return }
     $path = $dlg.SelectedPath
     # Accept the WoW folder or the _forever_ folder too, and walk down to AddOns.
     foreach ($tail in '_forever_\Interface\AddOns', 'Interface\AddOns', 'AddOns') {
-        if (Test-Path (Join-Path $path $tail)) { $path = Join-Path $path $tail; break }
+        if (Test-Path -LiteralPath (Join-Path $path $tail)) { $path = Join-Path $path $tail; break }
     }
     if ((Split-Path $path -Leaf) -ne 'AddOns') {
         [Windows.Forms.MessageBox]::Show("That doesn't look like an AddOns folder:`n$path", 'Change folder', 'OK', 'Warning') | Out-Null
@@ -486,7 +486,7 @@ $newVer.add_LinkClicked({
     if ($script:busy) { return }
     $u = $newVer.Tag
     # A git clone (the developer's copy) updates with git instead: just open the release page.
-    if (Test-Path (Join-Path $PSScriptRoot '.git')) { Start-Process $u.url; return }
+    if (Test-Path -LiteralPath (Join-Path $PSScriptRoot '.git')) { Start-Process $u.url; return }
     $ans = [Windows.Forms.MessageBox]::Show("Update Grumpy Shark Updater to $($u.version)?`nYour addon list and backups stay as they are. The window reopens when it's done.", 'Update the updater', 'YesNo', 'Question')
     if ($ans -ne 'Yes') { return }
     Set-Busy $true "Fetching version $($u.version)..."
@@ -554,4 +554,4 @@ $form.add_FormClosing({ param($s, $e) if ($script:busy) { $e.Cancel = $true; $st
 
 $form.Height += 24   # room for the startup tick box; done after layout so the list stretches and the buttons move down
 [void]$form.ShowDialog()
-Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
