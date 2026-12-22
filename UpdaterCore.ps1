@@ -284,9 +284,11 @@ function Expand-Release($latest, $work) {
     $ver = ([string]$latest.version).Split([IO.Path]::GetInvalidFileNameChars()) -join '_'
     $out = Join-Path $work "$ver~$([IO.Path]::GetFileNameWithoutExtension($name))"
     $zip = "$out.zip"
-    # Install moves the unpacked folders out, so an empty cache means "download again".
+    # Install moves the unpacked folders out, so any folder missing here means "download again". Handing out the rest
+    # would pass the missing ones off as no longer part of the addon.
     Repair-Leftovers $out
-    if (-not (Test-Path -LiteralPath $out) -or -not (Get-AddonDirs $out)) {
+    if (-not (Test-Path -LiteralPath $out) -or (Get-ZipFolders $zip | Where-Object { -not (Test-Path -LiteralPath (Join-Path $out $_)) })) {
+        Remove-Item -LiteralPath $out -Recurse -Force -ErrorAction SilentlyContinue
         $c = New-WebClient; $null = Wait-Task $c.DownloadFileTaskAsync($latest.url, $zip) $c $zip   # its result is an empty value that would join the folder list
         Assert-SafeZip $zip
         try { [IO.Compression.ZipFile]::ExtractToDirectory($zip, $out) }   # 3x faster than Expand-Archive; Assert-SafeZip loaded the assembly
@@ -295,6 +297,13 @@ function Expand-Release($latest, $work) {
     $folders = @(Get-AddonDirs $out)
     if (-not $folders) { throw 'download had no addon folders' }
     return $folders
+}
+
+# The top folders in a zip.
+function Get-ZipFolders($zip) {
+    $z = [IO.Compression.ZipFile]::OpenRead($zip)
+    try { $z.Entries | Where-Object { $_.FullName -match '[\\/]' } | ForEach-Object { ($_.FullName -replace '^(\.[\\/])+' -split '[\\/]')[0] } | Sort-Object -Unique }
+    finally { $z.Dispose() }
 }
 
 # Refuses a zip whose entries climb out of the folder it's unpacked into (..\ or C:\ paths).
@@ -313,8 +322,6 @@ function Test-AddonGone($config, $addon, $known, $latest, $work) {
     $recorded = @($addon.folders | Where-Object { $_ })
     $dirs = @(@($addon.folder) + $recorded | Where-Object { $_ })
     if (-not $dirs -or -not $known -or (& $here $dirs)) { return $false }
-    Repair-Leftovers $config.addonsPath   # cut off halfway through a move? put it back rather than call it gone
-    if (& $here $dirs) { return $false }
     if ($recorded) { return $true }
     # An addon added by link only has a guessed folder name until its first update: ask the release for the real ones.
     return -not (& $here @(Expand-Release $latest $work | ForEach-Object { $_.Name }))
@@ -323,6 +330,8 @@ function Test-AddonGone($config, $addon, $known, $latest, $work) {
 # Returns @{ status = 'current' | 'update' | 'missing' | 'error'; latest; folders; message }
 # Downloads only when it must (first time an addon is seen, to compare TOC versions).
 function Get-AddonStatus($config, $addon, $state, $work) {
+    try { Assert-Finished (Repair-Unfinished $config $state) $addon }   # first, so a cut-off addon is whole before it's judged
+    catch { return @{ status = 'error'; message = $_.Exception.Message } }
     try { $latest = Get-Latest $config $addon }
     catch { return @{ status = 'error'; message = $_.Exception.Message } }
 
@@ -460,13 +469,150 @@ function Test-HasFiles($dir) {
     catch { return $true }
 }
 
+# ---------- updates and undos that were cut off ----------
+# While an update or Undo moves folders, the backup holds a note of them: unfinished-<id>.json. It is written before the first
+# move, kept open (locked) while the work runs, and deleted once everything is in place or everything is back.
+# A note nobody has open was left by a crash, a power cut or a folder that got stuck; Repair-Unfinished sorts it out.
+$script:NotePattern = 'unfinished-*.json'
+
+function Get-Notes($backup) { Get-ChildItem -LiteralPath $backup -Filter $script:NotePattern -File -ErrorAction SilentlyContinue }
+
+# The versions are how Repair-Unfinished tells our own half-done folders from ones someone else installed since.
+function Get-NoteVersion($dir) { try { "$(Get-TocVersion $dir)" } catch { '' } }   # in use: the move will say so
+
+# $folders: name, saved (its name in the backup), had (was in AddOns before), new (this work puts a folder in), old/now (version saved / replacing it)
+function New-Note($backup, $kind, $config, $addon, $folders) {
+    $path = Join-Path $backup ('unfinished-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.json')
+    $file = [IO.File]::Open($path, 'CreateNew', 'ReadWrite', 'None')
+    try {
+        $b = [Text.Encoding]::UTF8.GetBytes((@{ kind = $kind; addon = $addon; addonsPath = (Get-FullPath $config.addonsPath); folders = @($folders) } | ConvertTo-Json -Depth 4))
+        $file.Write($b, 0, $b.Length); $file.Flush($true)   # on the disk before anything moves
+    } catch { $file.Dispose(); throw }
+    return $file
+}
+
+function Close-Note($file, [bool]$done) {
+    if (-not $file) { return }
+    $path = $file.Name; $file.Dispose()
+    if (-not $done) { return }
+    for ($i = 1; $i -le 10; $i++) { try { [IO.File]::Delete($path); return } catch { Start-Sleep -Milliseconds 300 } }   # a note that stays is harmless
+}
+
+# A backup with nothing in it would count as one of the last few and push out a good one.
+function Remove-EmptyBackup($backup) {
+    if (-not (Test-Path -LiteralPath $backup) -or (Get-Notes $backup)) { return }
+    if (-not (Get-AddonDirs $backup | Where-Object { Test-HasFiles $_.FullName })) { Remove-Folder $backup }
+}
+
+# Takes the current folders out and puts the saved ones in (a step without a saved one is only taken out). $dir is the AddOns folder.
+# All or nothing: if any folder can't be swapped everything goes back; steps still 'moved' or 'placed' after an error couldn't.
+function Switch-Folders($dir, $steps) {
+    foreach ($s in $steps) {
+        $s.target = Join-Path $dir $s.name; $s.had = Test-Path -LiteralPath $s.target; $s.moved = $false; $s.placed = $false
+        # Set aside next to where it was: same drive, so nothing needs copying.
+        $s.aside = New-SideName $dir $(if ($s.saved) { $s.name })
+    }
+    try {
+        foreach ($s in $steps | Where-Object { $_.had }) { Move-Folder $s.target $s.aside; $s.moved = $true }
+        foreach ($s in $steps | Where-Object { $_.saved }) { Move-Folder $s.saved $s.target; $s.placed = $true }
+    } catch {
+        $why = $_.Exception.Message
+        foreach ($s in $steps | Where-Object { $_.placed }) { try { Move-Folder $s.target $s.saved; $s.placed = $false } catch { } }
+        foreach ($s in $steps | Where-Object { $_.moved -and -not $_.placed }) { try { Move-Folder $s.aside $s.target; $s.moved = $false } catch { } }
+        foreach ($d in @($steps | Where-Object { $_.saved } | ForEach-Object { Split-Path $_.saved -Parent } | Sort-Object -Unique)) { Repair-Leftovers $d }
+        Repair-Leftovers $dir
+        foreach ($s in $steps | Where-Object { -not $_.placed -and (Test-Path -LiteralPath $_.target) }) { $s.moved = $false }
+        $old  = @($steps | Where-Object { $_.placed })
+        $lost = @($steps | Where-Object { $_.moved -and -not $_.placed })
+        if (-not $old -and -not $lost) { throw "$why Nothing was changed and your backup is still there." }
+        if ($old) { $why += " These folders are on the old version now: $($old.name -join ', ')." }
+        foreach ($s in $lost) {
+            $why += " $($s.name) couldn't be put back"
+            $side = Get-ChildItem -LiteralPath $dir -Directory -Force -Filter ".gsu-k*~$($s.name)" -ErrorAction SilentlyContinue | Select-Object -First 1
+            $why += if ($side) { "; it is safe in $($side.FullName)." } else { '.' }
+        }
+        throw "$why Close WoW, then click Check for updates to finish the undo."
+    }
+    foreach ($s in $steps | Where-Object { $_.moved }) { Remove-Folder $s.aside }
+}
+
+# After an undo: forget the versions, and switch the restored addons' updates off, or the next "Update now" reinstalls the version just undone.
+function Set-Undone($config, $names, $state) {
+    Remove-Item -LiteralPath $StatePath -ErrorAction SilentlyContinue   # next check re-reads versions from the TOC files
+    if ($state) { $state.Clear() }
+    foreach ($a in $config.addons) {
+        if (@(@($a.folder) + @($a.folders) | Where-Object { $_ -and $names -contains $_ }).Count) {
+            $a | Add-Member -NotePropertyName hold -NotePropertyValue $true -Force
+        }
+    }
+    Save-Config $config
+}
+
+# Sorts out work that was cut off: a half-done update goes back to the old version, a half-done undo is finished. Never throws.
+# A file in use leaves that one as it is, for the next check. Returns @{ fixed; where = folders put right, and their backups;
+# stuck = folders (and addons) still to do; busy = another updater is moving folders right now }.
+function Repair-Unfinished($config, $state) {
+    $r = @{ fixed = @(); where = @(); stuck = @(); busy = $false }
+    if (-not $config.addonsPath) { return $r }
+    Repair-Leftovers $config.addonsPath
+    $tries = $script:MoveTries; $script:MoveTries = 1   # this runs for every addon in a check: don't wait for a file in use
+    try {
+        foreach ($n in @(Get-ChildItem -LiteralPath $BackupRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike $script:SidePattern } | ForEach-Object { Get-Notes $_.FullName })) {
+            try { $file = [IO.File]::Open($n.FullName, 'Open', 'ReadWrite', 'None') }
+            catch { if (Test-Path -LiteralPath $n.FullName) { $r.busy = $true }; continue }
+            $done = $false; $note = $null; $backup = $n.DirectoryName
+            try {
+                $text = (New-Object IO.StreamReader $file).ReadToEnd()
+                try { $note = $text | ConvertFrom-Json } catch { }
+                if ($note.addonsPath) { $fixed = @(Repair-Note $note $backup $config $state); if ($fixed) { $r.fixed += $fixed; $r.where += $backup } }
+                $done = $true   # no readable note: it was cut off before the first move
+            } catch { $r.stuck += @($note.folders.name) + $note.addon }
+            finally { Close-Note $file $done }
+            if ($done) { Remove-EmptyBackup $backup }
+        }
+    } finally { $script:MoveTries = $tries }
+    return $r
+}
+
+# Sorts out one note; returns the folders it put right. Throws when it couldn't, with nothing changed.
+function Repair-Note($note, $backup, $config, $state) {
+    $dir = $note.addonsPath
+    if (-not (Test-Path -LiteralPath $dir)) { throw 'The AddOns folder is not there now.' }
+    Repair-Leftovers $dir; Repair-Leftovers $backup
+    $folders = @(foreach ($f in $note.folders) {
+        $target = Join-Path $dir $f.name; $saved = Join-Path $backup $f.saved
+        $x = @{ name = $f.name; had = $f.had; new = $f.new; now = $f.now; here = (Test-Path -LiteralPath $target); saved = $(if (Test-Path -LiteralPath $saved) { $saved }) }
+        if ($x.here) {
+            $v = "$(Get-TocVersion $target)"
+            # Neither the old version nor the one we were putting in: someone installed it since. Hands off.
+            if ($v -cne $f.old -and ($v -cne $f.now -or ($f.had -and -not $x.saved))) { return }
+            $x.ours = $f.new -and $v -ceq $f.now
+        }
+        $x
+    })
+    if ($note.kind -eq 'update') {
+        # Everything out and everything in: only the note was left to delete.
+        if (-not ($folders | Where-Object { ($_.new -and -not $_.ours) -or ($_.had -and -not $_.saved) })) { return }
+        $steps = @($folders | Where-Object { $_.saved -or ($_.ours -and -not $_.had) })
+    } else { $steps = @($folders | Where-Object { $_.saved }) }
+    if ($steps) { Switch-Folders $dir $steps }
+    if ($note.kind -eq 'undo') { $steps = $folders; Set-Undone $config @($folders.name) $state }
+    $steps | ForEach-Object { $_.name }
+}
+
+function Assert-Finished($left, $addon, $names) {
+    if ($left.busy) { throw 'Another updater window is moving addon folders right now. Try again when it is done.' }
+    $mine = @($addon.name) + @($addon.folder) + @($addon.folders) + @($names)
+    if ($left.stuck | Where-Object { $_ -and $mine -contains $_ }) { throw "An update or undo was cut off here, and it can't be put right while a file is open. Close WoW and anything else using the addon, then check again." }
+}
+
 # Installs one addon's latest release; old folders go into $backup. Returns the folder names.
 # All or nothing: every old folder is moved out before any new one goes in, and if one can't be moved everything goes back,
 # so a multi-folder addon (DBM, Questie) is never left mixing new and old versions.
 function Install-Addon($config, $addon, $latest, $work, $backup) {
     $folders = Expand-Release $latest $work
     $new = @($folders.Name)
-    Repair-Leftovers $config.addonsPath
+    Assert-Finished (Repair-Unfinished $config) $addon $new
     $steps = @(foreach ($f in $folders) { @{ name = $f.Name; from = $f.FullName } })
     # Folders this addon installed last time but no longer ships go to the backup too (undo brings them back).
     # Only folders recorded from our own earlier install, and never one another tracked addon claims.
@@ -478,11 +624,17 @@ function Install-Addon($config, $addon, $latest, $work, $backup) {
         $s.target = Join-Path $config.addonsPath $s.name; $s.saved = Join-Path $backup $s.name; $s.moved = $false; $s.placed = $false
         $s.had = Test-Path -LiteralPath $s.target
         # Already backed up in this same update (two addons sharing a folder)? That one is the version to keep.
-        if (Test-Path -LiteralPath $s.saved) { $s.saved = Join-Path $work ('replaced-' + [guid]::NewGuid().ToString('N')) }
+        # The other one is kept only until this addon is done, under a name that nothing takes for a backup.
+        $s.extra = Test-Path -LiteralPath $s.saved
+        if ($s.extra) { $s.saved = Join-Path $backup ('.gsu-r' + [guid]::NewGuid().ToString('N')) }
     }
+    $note = $null
     try {
+        New-Item -ItemType Directory $backup -Force | Out-Null
+        $note = New-Note $backup 'update' $config $addon.name @(foreach ($s in $steps) {
+            @{ name = $s.name; saved = (Split-Path $s.saved -Leaf); had = $s.had; new = [bool]$s.from; old = (Get-NoteVersion $s.target); now = $(if ($s.from) { Get-NoteVersion $s.from } else { '' }) }
+        })
         foreach ($s in $steps | Where-Object { $_.had }) {
-            New-Item -ItemType Directory $backup -Force | Out-Null
             Move-Folder $s.target $s.saved
             $s.moved = $true
         }
@@ -492,18 +644,20 @@ function Install-Addon($config, $addon, $latest, $work, $backup) {
         }
     } catch {
         $why = $_.Exception.Message
-        # New folders go back to the unpacked copy, or a retry would find it short and install only the rest.
+        # New folders go back to the unpacked copy, which saves downloading it again.
         foreach ($s in $steps | Where-Object { $_.placed }) { try { Move-Folder $s.target $s.from; $s.placed = $false } catch { } }
         foreach ($s in $steps | Where-Object { $_.moved -and -not $_.placed }) { try { Move-Folder $s.saved $s.target; $s.moved = $false } catch { } }
         Repair-Leftovers $config.addonsPath
-        # An empty backup would count as one of the last few and push out a good one.
-        if ((Test-Path -LiteralPath $backup) -and -not (Test-HasFiles $backup)) { Remove-Folder $backup }
         $stuck = @($steps | Where-Object { $_.placed -or ($_.had -and -not (Test-Path -LiteralPath $_.target)) })
+        Close-Note $note (-not $stuck); Remove-EmptyBackup $backup
         if (-not $stuck) { throw "$why $(if ($steps | Where-Object { $_.had }) { 'Your old version is still installed.' } else { 'Nothing was installed.' })" }
         $why += " These folders couldn't be put back: $($stuck.name -join ', ')."
-        if ($stuck | Where-Object { $_.moved }) { $why += " Their old version is safe in $(Split-Path @($stuck | Where-Object { $_.moved })[0].saved -Parent). Close WoW and click Undo last update to put it back." }
+        if ($stuck | Where-Object { $_.moved }) { $why += " Their old version is safe in $(Split-Path @($stuck | Where-Object { $_.moved })[0].saved -Parent). Close WoW, then click Check for updates to put it back." }
         throw $why
     }
+    Close-Note $note $true
+    foreach ($s in $steps | Where-Object { $_.extra -and $_.moved }) { Remove-Folder $s.saved }
+    Remove-EmptyBackup $backup
     $addon | Add-Member -NotePropertyName folders -NotePropertyValue $new -Force
     Save-Config $config
     return $new
@@ -513,15 +667,16 @@ function Install-Addon($config, $addon, $latest, $work, $backup) {
 function Get-Backups {
     Repair-Leftovers $BackupRoot
     foreach ($b in @(Get-ChildItem -LiteralPath $BackupRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike $script:SidePattern } | Sort-Object Name -Descending)) {
-        Repair-Leftovers $b.FullName
+        if (-not (Get-Notes $b.FullName)) { Repair-Leftovers $b.FullName }
         if (Get-AddonDirs $b.FullName | Where-Object { Test-HasFiles $_.FullName }) { $b }
     }
 }
 
 function Remove-OldBackups {
     # Count only backups without an empty folder in them, so a bad one never pushes out a good one.
+    # One with unfinished work may hold the only copy of an addon: never deleted.
     $good = 0
-    foreach ($b in @(Get-Backups)) {
+    foreach ($b in @(Get-Backups | Where-Object { -not (Get-Notes $_.FullName) })) {
         if ($good -ge $KeepBackups) { Remove-Folder $b.FullName }
         elseif (-not (Get-AddonDirs $b.FullName | Where-Object { -not (Test-HasFiles $_.FullName) })) { $good++ }
     }
@@ -529,53 +684,34 @@ function Remove-OldBackups {
 }
 
 # Puts the newest backup's folders back. Returns the folder names restored (empty if no backup).
-# All or nothing: the current folders are set aside first, and if any folder can't be swapped everything goes back as it was.
+# All or nothing: if any folder can't be swapped everything goes back as it was.
 function Restore-LastBackup($config) {
+    $left = Repair-Unfinished $config
+    Assert-Finished $left $null $left.stuck
     $last = Get-Backups | Select-Object -First 1
+    # Was the last update or undo cut off? Then putting that right was the undo; don't undo the update before it as well.
+    if ($left.fixed -and -not ($last -and $left.where -contains $last.FullName)) { Set-Undone $config $left.fixed; return $left.fixed }
     if (-not $last) { return @() }
-    Repair-Leftovers $config.addonsPath
-    $steps = @(foreach ($dir in Get-AddonDirs $last.FullName) {
-        $target = Join-Path $config.addonsPath $dir.Name
-        # Set aside next to where it was: same drive, so nothing needs copying.
-        @{ name = $dir.Name; saved = $dir.FullName; target = $target; aside = (New-SideName $config.addonsPath $dir.Name); had = (Test-Path -LiteralPath $target); moved = $false; placed = $false }
-    })
+    $steps = @(foreach ($dir in Get-AddonDirs $last.FullName) { @{ name = $dir.Name; saved = $dir.FullName; target = (Join-Path $config.addonsPath $dir.Name) } })
     # Half a backup (versions up to 1.0.9 could leave one) must not replace a working addon.
     $bad = @($steps | Where-Object {
         -not (Test-HasFiles $_.saved) -or
         ((Get-ChildItem -LiteralPath $_.target -Filter *.toc -ErrorAction SilentlyContinue) -and -not (Get-ChildItem -LiteralPath $_.saved -Filter *.toc))
     })
-    if ($bad) { throw "The last backup is missing files for $($bad.name -join ', '), so it wasn't used and nothing was changed. To undo the update before it instead, delete $($last.FullName) and try again." }
+    if ($bad) { throw "The last backup is missing files for $($bad.name -join ', '), so it wasn't used and nothing was changed. To undo the update before it instead, move the folder $($last.FullName) somewhere else, such as your Desktop, and try again." }
+    $note = New-Note $last.FullName 'undo' $config $null @(foreach ($s in $steps) {
+        @{ name = $s.name; saved = $s.name; had = $true; new = $true; old = (Get-NoteVersion $s.saved); now = (Get-NoteVersion $s.target) }
+    })
+    $done = $false
     try {
-        foreach ($s in $steps | Where-Object { $_.had }) { Move-Folder $s.target $s.aside; $s.moved = $true }
-        foreach ($s in $steps) { Move-Folder $s.saved $s.target; $s.placed = $true }
-    } catch {
-        $why = $_.Exception.Message
-        foreach ($s in $steps | Where-Object { $_.placed }) { try { Move-Folder $s.target $s.saved; $s.placed = $false } catch { } }
-        foreach ($s in $steps | Where-Object { $_.moved -and -not $_.placed }) { try { Move-Folder $s.aside $s.target; $s.moved = $false } catch { } }
-        Repair-Leftovers $last.FullName; Repair-Leftovers $config.addonsPath
-        $old  = @($steps | Where-Object { $_.placed })
-        $lost = @($steps | Where-Object { -not $_.placed -and $_.had -and -not (Test-Path -LiteralPath $_.target) })
-        if (-not $old -and -not $lost) { throw "$why Nothing was changed and your backup is still there." }
-        if ($old) { $why += " These folders are on the old version now: $($old.name -join ', ')." }
-        foreach ($s in $lost) {
-            $why += " $($s.name) couldn't be put back"
-            $side = Get-ChildItem -LiteralPath $config.addonsPath -Directory -Force -Filter ".gsu-k*~$($s.name)" -ErrorAction SilentlyContinue | Select-Object -First 1
-            $why += if ($side) { "; it is safe in $($side.FullName)." } else { '.' }
-        }
-        throw "$why Close WoW and try Undo again."
-    }
-    foreach ($s in $steps | Where-Object { $_.moved }) { Remove-Folder $s.aside }
-    $names = @($steps | ForEach-Object { $_.name })
+        Switch-Folders $config.addonsPath $steps
+        $names = @($steps | ForEach-Object { $_.name })
+        Set-Undone $config $names
+        $done = $true
+    } catch { $done = -not ($steps | Where-Object { $_.placed -or $_.moved }); throw }
+    finally { Close-Note $note $done }
     Remove-Folder $last.FullName
-    Remove-Item -LiteralPath $StatePath -ErrorAction SilentlyContinue   # next check re-reads versions from the TOC files
-    # Switch the restored addons' updates off, or the next "Update now" reinstalls the version just undone.
-    foreach ($a in $config.addons) {
-        if (@(@($a.folder) + @($a.folders) | Where-Object { $_ -and $names -contains $_ }).Count) {
-            $a | Add-Member -NotePropertyName hold -NotePropertyValue $true -Force
-        }
-    }
-    Save-Config $config
-    return $names
+    return @($left.fixed + $names | Select-Object -Unique)
 }
 
 # ---------- Find my addons ----------

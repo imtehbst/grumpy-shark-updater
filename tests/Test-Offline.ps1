@@ -387,9 +387,13 @@ try {
     $script:trap = $true
     $msg = Get-Failure { Install-Addon $cf $a $l $work $bk }
     ${function:Move-Folder} = $script:realMove; $script:trap = $false
-    Check ($msg -like "No room.*couldn't be put back: TwoA. Their old version is safe in $bk.*Undo*" -and (Ver $bk 'TwoA') -eq 'old' -and (Ver $ap 'TwoB') -eq 'old') "a new folder that can't come out again: the message names it and where the old one is"
+    Check ($msg -like "No room.*couldn't be put back: TwoA. Their old version is safe in $bk.*Check for updates*" -and (Ver $bk 'TwoA') -eq 'old' -and (Ver $ap 'TwoB') -eq 'old') "a new folder that can't come out again: the message names it and where the old one is"
+    New-Toc (Join $BackupRoot '2026-01-31_000000' 'TwoA') '## Version: older'
+    Check ((@(Restore-LastBackup $cf) -join ',') -eq 'TwoA' -and (Ver $ap 'TwoA') -eq 'old' -and (Ver $ap 'TwoB') -eq 'old' -and -not (Test-Path -LiteralPath $bk)) 'and Undo then finishes putting the old version back, without undoing the update before it too'
+    Remove-Folder (Join $BackupRoot '2026-01-31_000000')
+    $a.hold = $false
+    Check ((@(Install-Addon $cf $a $l $work $bk) -join ',') -eq 'TwoA,TwoB' -and (Ver $ap 'TwoA') -eq 'new' -and (Ver $ap 'TwoB') -eq 'new') 'the next update in the same session installs every folder, not just those still unpacked'
     Restore-LastBackup $cf | Out-Null
-    Check ((Ver $ap 'TwoA') -eq 'old' -and (Ver $ap 'TwoB') -eq 'old') 'and Undo then finishes putting the old version back'
 
     # Two addons sharing a folder in one update: the backup keeps the version from before the update.
     $a.hold = $false; $work = New-WorkFolder
@@ -402,7 +406,7 @@ try {
     $half = Join $BackupRoot '2026-03-03_000000'
     New-Item -ItemType Directory (Join $half 'TwoA') | Out-Null; Set-Content -LiteralPath (Join $half 'TwoA' 'only.lua') 'x'; New-Toc (Join $half 'TwoB') '## Version: older'
     $msg = Get-Failure { Restore-LastBackup $cf }
-    Check ($msg -like "*missing files for TwoA,*nothing was changed*$half*" -and (Ver $ap 'TwoA') -eq 'new' -and (Ver $ap 'TwoB') -eq 'new') 'undo refuses a backup with files missing, and says which'
+    Check ($msg -like "*missing files for TwoA,*nothing was changed*move the folder $half somewhere else*" -and (Ver $ap 'TwoA') -eq 'new' -and (Ver $ap 'TwoB') -eq 'new') 'undo refuses a backup with files missing, and says which'
     Remove-Folder $half
     New-Item -ItemType Directory (Join $half 'TwoA') | Out-Null; New-Toc (Join $half 'TwoB') '## Version: older'
     Check ((Get-Failure { Restore-LastBackup $cf }) -like '*missing files for TwoA,*') 'undo refuses a backup with an empty folder next to a good one'
@@ -420,6 +424,116 @@ try {
     New-Toc (Join $ap '.gsu-d999999-abc123') "## Version: junk`n## X-Curse-Project-ID: 77"
     function Get-WowiForeverMap { @{} }
     Check (-not (Find-NewAddons $cf) -and -not (Find-CurseforgeFolder $cf 77).folder) 'Find my addons ignores side names'
+
+    # ---------- cut off for good: the updater is killed at every step ----------
+    # A second PowerShell does the work and kills itself at step N (just before every rename, copy, delete, note and save),
+    # for N = 1, 2, 3... until it gets through. After the next check the addon must be whole.
+    Set-Content -LiteralPath (Join $app 'kill.ps1') @'
+param($ap, $what, [int]$n, [int]$copy, $url, $bk)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'UpdaterCore.ps1')
+$script:AlwaysCopy = [bool]$copy; $script:left = $n
+function Step { if (--$script:left -eq 0) { [Diagnostics.Process]::GetCurrentProcess().Kill(); Start-Sleep 60 } }
+foreach ($f in 'Rename-Folder', 'Copy-FolderTree', 'Remove-Folder', 'New-Note', 'Close-Note', 'Save-Config') {
+    Set-Item "function:Real-$f" (Get-Item "function:$f").ScriptBlock
+    Set-Item "function:$f" ([scriptblock]::Create("Step; Real-$f @args"))
+}
+$cf = Read-Config; $cf.addonsPath = $ap; $a = $cf.addons[0]; $work = New-WorkFolder
+function Get-Latest { @{ version = '2'; url = $url; file = 'kill.zip' } }
+if ($what -eq 'update') { Install-Addon $cf $a (Get-Latest) $work $bk | Out-Null }
+if ($what -eq 'undo')   { Restore-LastBackup $cf | Out-Null }
+if ($what -eq 'check')  { Get-AddonStatus $cf $a (Read-State) $work | Out-Null }
+'@
+    $kz = Join $box 'kill.zip'; New-Zip $kz 'TwoA/TwoA.toc', 'TwoA/Libs/x.lua', 'TwoB/TwoB.toc', 'TwoNew/TwoNew.toc'
+    $l = @{ version = '2'; url = (Get-Url $kz); file = 'kill.zip' }
+    $exe = (Get-Process -Id $PID).Path; $bk = Join $BackupRoot '2026-05-01_000000'
+    # The version of all four folders, e.g. old,old,old,- ; side names, notes and half folders show up as extra text.
+    function Whole($dir) {
+        $v = @('TwoA', 'TwoB', 'TwoOld', 'TwoNew' | ForEach-Object { if (Test-Path -LiteralPath (Join $dir $_)) { Ver $dir $_ } else { '-' } }) -join ','
+        if ((Test-Path -LiteralPath (Join $dir 'TwoA')) -and -not (Test-Path -LiteralPath (Join $dir 'TwoA' 'Libs' 'x.lua'))) { $v += ' TwoA is half' }
+        "$v$(@(Get-ChildItem -LiteralPath $dir -Force | Where-Object { $_.Name -notin 'TwoA', 'TwoB', 'TwoOld', 'TwoNew' } | ForEach-Object { " +$($_.Name)" }))"
+    }
+    function Start-Fresh($what) {
+        Get-ChildItem -LiteralPath $BackupRoot -Force | Remove-Item -Recurse -Force
+        $script:ap = Join $box ('kill ' + [guid]::NewGuid().ToString('N')) 'AddOns'
+        foreach ($f in 'TwoA', 'TwoB', 'TwoOld') { New-Toc (Join $ap $f) '## Version: old' }
+        New-Item -ItemType Directory (Join $ap 'TwoA' 'Libs') | Out-Null; Set-Content -LiteralPath (Join $ap 'TwoA' 'Libs' 'x.lua') 'x'
+        $script:a = [pscustomobject]@{ name = 'Two'; source = 'github'; folder = 'TwoA'; folders = @('TwoA', 'TwoB', 'TwoOld'); hold = $false }
+        $script:cf = [pscustomobject]@{ addonsPath = $ap; flavor = 'forever'; addons = @($a) }
+        if ($what -eq 'shared') { New-Toc (Join $bk 'TwoA') '## Version: older' }   # another addon in this update already replaced TwoA
+        $script:work = New-WorkFolder
+        if ($what -eq 'undo') { Install-Addon $cf $a $l $work $bk | Out-Null }
+        Save-Config $cf; Save-State @{ Two = $(if ($what -eq 'undo') { '2' } else { '1' }) }
+    }
+    function Invoke-Killed($what, $n, $copy) {   # True when it was killed, False when it got to the end
+        $p = Start-Process $exe "-NoProfile -ExecutionPolicy Bypass -File `"$(Join $app 'kill.ps1')`" `"$ap`" $what $n $([int]$copy) `"$($l.url)`" `"$bk`"" -NoNewWindow -Wait -PassThru
+        $p.ExitCode -ne 0
+    }
+    $oldSet = 'old,old,old,-'; $newSet = 'new,new,-,new'
+    foreach ($case in 'update', 'undo', 'shared' | ForEach-Object { $k = $_; $false, $true | ForEach-Object { @{ what = $k; copy = $_ } } }) {
+        if ($case.what -eq 'shared' -and $case.copy) { continue }
+        $bad = @(); $seen = @{}
+        for ($n = 1; $n -lt 200; $n++) {
+            Start-Fresh $case.what
+            $killed = Invoke-Killed $(if ($case.what -eq 'undo') { 'undo' } else { 'update' }) $n $case.copy
+            if (-not $killed) { break }
+            $st = Read-State; $script:cf = Read-Config; $cf.addonsPath = $ap; $a = $cf.addons[0]
+            $s = Get-AddonStatus $cf $a $st $work
+            $now = Whole $ap; $seen[$now] = 1
+            $ok = if ($case.what -eq 'undo') { ($now -eq 'old,old,old,new' -and $a.hold -and -not $st.Two) -or ($now -eq $newSet -and (Whole $bk) -eq $oldSet) }
+                else { $now -eq $newSet -or ($now -eq $oldSet -and $s.status -eq 'update') }
+            if (@(Get-ChildItem -LiteralPath $BackupRoot -Recurse -Force -Filter 'unfinished-*')) { $ok = $false }
+            if ($case.what -eq 'shared' -and (Ver $bk 'TwoA') -ne 'older') { $ok = $false }
+            if (-not $ok) { $bad += "step $n`: $now, $($s.status)" }
+            if ($now -eq $oldSet) {   # and the update can simply be done again
+                Install-Addon $cf $a $l $work (Join $BackupRoot '2026-05-02_000000') | Out-Null
+                if ((Whole $ap) -ne $newSet) { $bad += "step $n, updated again: $(Whole $ap)" }
+            }
+        }
+        Check (-not $bad -and $n -gt 5 -and $n -lt 200 -and $seen.Count -eq 2) "killed at each of $($n - 1) steps ($($case.what)$(if ($case.copy) { ', other drive' })): whole after the next check $($bad -join '; ')"
+    }
+    # and killed again while the next check is putting it right
+    foreach ($what in 'update', 'undo') {
+        $bad = @()
+        for ($n = 1; $n -lt 200; $n++) {
+            Start-Fresh $what; [void](Invoke-Killed $what $(if ($what -eq 'undo') { 5 } else { 6 }) $false)   # one folder in, one still out
+            if ((Whole $ap) -notmatch '^(old,-|new,-)') { $bad += "not cut off halfway: $(Whole $ap)" }
+            $script:killed = Invoke-Killed 'check' $n $false
+            $script:cf = Read-Config; $cf.addonsPath = $ap; $a = $cf.addons[0]
+            [void](Get-AddonStatus $cf $a (Read-State) $work)
+            $now = Whole $ap
+            if ($now -ne $(if ($what -eq 'undo') { 'old,old,old,new' } else { $oldSet }) -or (Get-ChildItem -LiteralPath $BackupRoot -Recurse -Force -Filter 'unfinished-*')) { $bad += "step $n`: $now" }
+            if (-not $killed) { break }
+        }
+        Check (-not $bad -and $n -gt 5 -and $n -lt 200) "killed $what, then killed at each of $($n - 1) steps of putting it right: whole after the check after that $($bad -join '; ')"
+    }
+
+    # What the next check does with a cut-off update when something is in its way.
+    function Get-Latest($config, $addon) { $l }
+    $script:trap = $true
+    function Move-Folder($from, $to) { if ($script:trap -and $from -match "~kill${sep}TwoB$") { throw 'cut' }; if ($script:trap -and $script:cut) { throw 'cut' }; & $script:realMove $from $to; if ($to -match "AddOns${sep}TwoA$") { $script:cut = $true } }
+    function New-Cut { $script:cut = $false; $script:trap = $true; Start-Fresh 'update'; [void](Get-Failure { Install-Addon $cf $a $l $work $bk }); $script:trap = $false }
+    New-Cut
+    Check ((Whole $ap) -eq 'new,-,-,-' -and (Whole $bk) -like 'old,old,old,- +unfinished-*') '(a cut-off update: one new folder in, the old ones in the backup)'
+    foreach ($d in '2026-06-01', '2026-06-02', '2026-06-03', '2026-06-04') { New-Toc (Join $BackupRoot $d 'Other') '## Version: x' }
+    Remove-OldBackups
+    Check ((Whole $bk) -like 'old,old,old,- +unfinished-*' -and @(Get-ChildItem -LiteralPath $BackupRoot).Count -eq 4) 'tidying backups never deletes an unfinished one'
+    $script:stuck = "AddOns${sep}TwoA$"
+    $s = Get-AddonStatus $cf $a @{ Two = '1' } $work
+    Check ($s.status -eq 'error' -and $s.message -like '*Close WoW*check again*' -and (Whole $ap) -eq 'new,-,-,-' -and (Whole $bk) -like 'old,old,old,- +unfinished-*') 'a file open during the check: everything is left alone, and the addon says so'
+    Check ((Get-Failure { Install-Addon $cf $a $l $work (New-BackupPath) }) -like '*cut off*Close WoW*' -and (Get-Failure { Restore-LastBackup $cf }) -like '*cut off*Close WoW*') 'and neither an update nor Undo goes over it'
+    Check ((Get-AddonStatus $cf ([pscustomobject]@{ name = 'Else'; folder = 'Else' }) @{} $work).message -notlike '*cut off*') 'while other addons carry on'
+    $script:stuck = ''
+    $held = [IO.File]::Open((Get-Notes $bk).FullName, 'Open', 'ReadWrite', 'None')
+    $s = Get-AddonStatus $cf $a @{ Two = '1' } $work
+    Check ($s.message -like '*Another updater window*' -and (Whole $ap) -eq 'new,-,-,-') 'another updater still working on it: left alone'
+    $held.Dispose()
+    Check ((Get-AddonStatus $cf $a @{ Two = '1' } $work).status -eq 'update' -and (Whole $ap) -eq $oldSet -and -not (Test-Path -LiteralPath $bk)) 'the check after that puts the old version back'
+    New-Cut
+    foreach ($f in 'TwoA', 'TwoB') { Remove-Folder (Join $ap $f); New-Toc (Join $ap $f) '## Version: 3' }
+    [void](Get-AddonStatus $cf $a @{ Two = '1' } $work)
+    Check ((Ver $ap 'TwoA') -eq '3' -and (Ver $ap 'TwoB') -eq '3' -and (Whole $bk) -eq $oldSet) 'a newer version installed by hand since then is never replaced, and the backup is kept'
+    ${function:Move-Folder} = $script:realMove
 
     # Self-update: one file that can't be replaced puts the old files back.
     $self = Join $box 'self'; New-Item -ItemType Directory (Join $self 'art') | Out-Null

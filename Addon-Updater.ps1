@@ -310,6 +310,7 @@ function Invoke-Check {
             $r = Invoke-Background { param($c, $a, $s, $w) Get-AddonStatus $c $a $s $w } @($config, $addon, $state, $work)
             if ($r.firstSeen) { $state[$addon.name] = $r.latest.version; Save-State $state }
             $results[$addon.name] = $r
+            if ([bool]$row.Cells['On'].Value -eq [bool]$addon.hold) { $row.Cells['On'].Value = -not $addon.hold }   # the check finished a cut-off undo
             Set-RowStatus $row
         }
     } finally { Set-Busy $false ('Checked ' + (Get-Date -Format 't')) }   # never leave the buttons stuck on busy
