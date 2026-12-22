@@ -87,6 +87,7 @@ try {
         $s = Get-AddonStatus $config $addon $state $work
         switch ($s.status) {
             'error'   { Write-Line "$label could not check: $($s.message)" Red }
+            'missing' { Write-Line "$label not installed (folder is gone) - skipped" Yellow }
             'current' {
                 Write-Line "$label up to date ($($s.latest.version))" DarkGray
                 if ($s.firstSeen -and -not $DryRun) { $state[$addon.name] = $s.latest.version; Save-State $state }

@@ -248,16 +248,28 @@ function Get-InstalledText($addon) {
     return 'not installed'
 }
 
+# Each row carries its addon in .Tag: clicking a column header sorts the rows, so a row's number says nothing about the list.
+function Add-AddonRow($addon) {
+    $i = $grid.Rows.Add((-not $addon.hold), $addon.name, (Get-InstalledText $addon), '', '')
+    $grid.Rows[$i].Tag = $addon
+}
+
+function Get-AddonRow($addon) {
+    foreach ($row in $grid.Rows) { if ($row.Tag -eq $addon) { return $row } }
+}
+
 function Set-RowStatus($row) {
-    $addon = $config.addons[$row.Index]
+    $addon = $row.Tag
     $r = $results[$addon.name]
     $cell = $row.Cells['Status']
     $row.Cells['Installed'].Value = Get-InstalledText $addon
     $cell.ToolTipText = if ($r -and $r.message) { $r.message } else { '' }   # hover a red row to see why
     if (-not $r) { $cell.Value = ''; return }
+    if ($r.status -eq 'missing') { $row.Cells['Installed'].Value = 'not installed' }   # not the version remembered from before
     $row.Cells['Latest'].Value = if ($r.latest) { Format-Version $r.latest.version } else { '-' }
     switch ($r.status) {
         'current' { $cell.Value = 'Up to date';      $cell.Style.ForeColor = $kelp }
+        'missing' { $cell.Value = 'Not installed';   $cell.Style.ForeColor = $muted }
         'error'   { $cell.Value = "Couldn't check";  $cell.Style.ForeColor = $blood }
         'failed'  { $cell.Value = 'Update failed (hover for why)'; $cell.Style.ForeColor = $blood }
         'update'  {
@@ -290,15 +302,15 @@ function Invoke-Check {
     Set-Busy $true 'Sniffing for updates...'
     $script:state = Read-State
     try {
-        for ($i = 0; $i -lt $config.addons.Count; $i++) {
-            $addon = $config.addons[$i]
-            $grid.Rows[$i].Cells['Status'].Value = 'Checking...'
-            $grid.Rows[$i].Cells['Status'].Style.ForeColor = $muted
+        foreach ($addon in $config.addons) {
+            $row = Get-AddonRow $addon
+            $row.Cells['Status'].Value = 'Checking...'
+            $row.Cells['Status'].Style.ForeColor = $muted
             [Windows.Forms.Application]::DoEvents()
             $r = Invoke-Background { param($c, $a, $s, $w) Get-AddonStatus $c $a $s $w } @($config, $addon, $state, $work)
             if ($r.firstSeen) { $state[$addon.name] = $r.latest.version; Save-State $state }
             $results[$addon.name] = $r
-            Set-RowStatus $grid.Rows[$i]
+            Set-RowStatus $row
         }
     } finally { Set-Busy $false ('Checked ' + (Get-Date -Format 't')) }   # never leave the buttons stuck on busy
     Update-Summary
@@ -309,18 +321,18 @@ function Invoke-Update {
     $backup = New-BackupPath
     $done = 0
     try {
-        for ($i = 0; $i -lt $config.addons.Count; $i++) {
-            $addon = $config.addons[$i]
+        foreach ($addon in $config.addons) {
             $r = $results[$addon.name]
             if ($addon.hold -or -not $r -or $r.status -ne 'update') { continue }
-            $grid.Rows[$i].Cells['Status'].Value = 'Installing...'
+            $row = Get-AddonRow $addon
+            $row.Cells['Status'].Value = 'Installing...'
             [Windows.Forms.Application]::DoEvents()
             try {
                 Invoke-Background { param($c, $a, $l, $w, $b) Install-Addon $c $a $l $w $b } @($config, $addon, $r.latest, $work, $backup) | Out-Null
                 $state[$addon.name] = $r.latest.version; Save-State $state
                 $r.status = 'done'; $done++
             } catch { $r.status = 'failed'; $r.message = $_.Exception.Message }
-            Set-RowStatus $grid.Rows[$i]
+            Set-RowStatus $row
         }
         Invoke-Background { Remove-OldBackups }
     } finally {
@@ -335,18 +347,18 @@ function Invoke-Update {
 function Add-Tracked($entries) {
     foreach ($e in $entries) {
         $config.addons = @($config.addons) + $e
-        [void]$grid.Rows.Add($true, $e.name, (Get-InstalledText $e), '', '')
+        Add-AddonRow $e
     }
     Save-Config $config
 }
 
-function Remove-Tracked($index) {
-    $addon = $config.addons[$index]
+function Remove-Tracked($row) {
+    $addon = $row.Tag
     $config.addons = @($config.addons | Where-Object { $_.name -ne $addon.name })
     Save-Config $config
     $results.Remove($addon.name)
     if ($state.ContainsKey($addon.name)) { $state.Remove($addon.name); Save-State $state }
-    $grid.Rows.RemoveAt($index)
+    $grid.Rows.Remove($row)
     Update-Summary
     $status.Text = "Stopped tracking $($addon.name) (its files are left alone)."
 }
@@ -444,7 +456,7 @@ Show-Folder | Out-Null
 
 # ---------- fill rows ----------
 foreach ($addon in $config.addons) {
-    [void]$grid.Rows.Add((-not $addon.hold), $addon.name, (Get-InstalledText $addon), '', '')
+    Add-AddonRow $addon
 }
 
 # ---------- events ----------
@@ -454,7 +466,7 @@ $grid.add_CurrentCellDirtyStateChanged({
 $grid.add_CellValueChanged({
     param($s, $e)
     if ($e.RowIndex -lt 0 -or $grid.Columns[$e.ColumnIndex].Name -ne 'On') { return }
-    $addon = $config.addons[$e.RowIndex]
+    $addon = $grid.Rows[$e.RowIndex].Tag
     $on = [bool]$grid.Rows[$e.RowIndex].Cells['On'].Value
     $addon | Add-Member -NotePropertyName hold -NotePropertyValue (-not $on) -Force
     Save-Config $config
@@ -509,7 +521,7 @@ $grid.add_CellMouseDown({
     if ($e.Button -eq 'Right' -and $e.RowIndex -ge 0) { $grid.ClearSelection(); $grid.Rows[$e.RowIndex].Selected = $true; $grid.CurrentCell = $grid.Rows[$e.RowIndex].Cells[1] }
 })
 $menu.add_Opening({ param($s, $e) if ($script:busy -or $grid.SelectedRows.Count -eq 0) { $e.Cancel = $true } })   # removing a row mid-check shifts the list
-$stopItem.add_Click({ if ($grid.SelectedRows.Count) { Remove-Tracked $grid.SelectedRows[0].Index } })
+$stopItem.add_Click({ if ($grid.SelectedRows.Count) { Remove-Tracked $grid.SelectedRows[0] } })
 
 $btnCheck.add_Click({ if (-not $script:busy) { Invoke-Check } })
 $btnUpdate.add_Click({ if (-not $script:busy -and $script:pending) { Invoke-Update } })
@@ -518,10 +530,12 @@ $btnUndo.add_Click({
     $ans = [Windows.Forms.MessageBox]::Show('Put back the addon versions from before the last update?', 'Undo last update', 'YesNo', 'Question')
     if ($ans -ne 'Yes') { return }
     Set-Busy $true 'Putting the old versions back...'
-    try { $names = @(Invoke-Background { param($c) Restore-LastBackup $c } @(,$config)) } finally { Set-Busy $false '' }
+    try { $names = @(Invoke-Background { param($c) Restore-LastBackup $c } @(,$config)) }
+    catch { [Windows.Forms.MessageBox]::Show("Couldn't undo: $($_.Exception.Message)", 'Undo last update', 'OK', 'Warning') | Out-Null; return }
+    finally { Set-Busy $false '' }
     if (-not $names) { $status.Text = 'Nothing to undo.'; return }
     # Restore-LastBackup switched those addons' updates off; show it in the tick boxes.
-    for ($i = 0; $i -lt $config.addons.Count; $i++) { $grid.Rows[$i].Cells['On'].Value = -not $config.addons[$i].hold }
+    foreach ($row in $grid.Rows) { $row.Cells['On'].Value = -not $row.Tag.hold }
     Invoke-Check
     $status.Text = "Restored: $($names -join ', '). Their updates are switched off - tick them to update again."
 })
