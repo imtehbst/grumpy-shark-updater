@@ -290,7 +290,7 @@ function Test-AddonGone($config, $addon, $known, $latest, $work) {
     $here = { param($names) [bool]($names | Where-Object { Test-Path -LiteralPath (Join-Path $config.addonsPath $_) }) }
     $recorded = @($addon.folders | Where-Object { $_ })
     $dirs = @(@($addon.folder) + $recorded | Where-Object { $_ })
-    if (-not $dirs -or -not ($known -or $recorded) -or (& $here $dirs)) { return $false }
+    if (-not $dirs -or -not $known -or (& $here $dirs)) { return $false }
     if ($recorded) { return $true }
     # An addon added by link only has a guessed folder name until its first update: ask the release for the real ones.
     return -not (& $here @(Expand-Release $latest $work | ForEach-Object { $_.Name }))

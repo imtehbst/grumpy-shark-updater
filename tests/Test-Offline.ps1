@@ -275,7 +275,8 @@ try {
     Remove-Item -LiteralPath (Join $ap 'TwoA') -Recurse
     Check ((Get-AddonStatus $cf $a @{ Two = '1' } $work).status -eq 'update') 'one of its two folders left: still offered (the update repairs it)'
     Remove-Item -LiteralPath (Join $ap 'TwoB') -Recurse
-    foreach ($s in @{ Two = '1' }, @{ Two = '2' }, @{}) { Check ((Get-AddonStatus $cf $a $s $work).status -eq 'missing') "all its folders gone, remembered version '$($s.Two)': missing" }
+    foreach ($s in @{ Two = '1' }, @{ Two = '2' }) { Check ((Get-AddonStatus $cf $a $s $work).status -eq 'missing') "all its folders gone, remembered version '$($s.Two)': missing" }
+    Check ((Get-AddonStatus $cf $a @{} $work).status -eq 'update') 'nothing remembered (a new AddOns folder was picked): offered again'
     $link = [pscustomobject]@{ name = 'Two'; source = 'github'; folder = 'two-repo'; hold = $false }
     Check ((Get-AddonStatus $cf $link @{} $work).status -eq 'update') 'an addon just added by link, never installed: still offered'
     Check ((Get-AddonStatus $cf $link @{ Two = '1' } $work).status -eq 'missing') 'added by link, installed before, now gone: missing'
