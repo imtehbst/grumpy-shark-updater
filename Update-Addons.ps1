@@ -103,7 +103,7 @@ try {
                         $state[$addon.name] = $s.latest.version; Save-State $state
                         $updated++
                         Write-Line "$label updated: $from -> $($s.latest.version)" Green
-                    } catch { Write-Line "$label update failed, kept $from`: $($_.Exception.Message)" Red }
+                    } catch { Write-Line "$label update failed: $($_.Exception.Message)" Red }
                 }
             }
         }
@@ -116,7 +116,7 @@ Remove-OldBackups
 Write-Line ''
 if ($DryRun)      { Write-Line 'Dry run finished.' Cyan }
 elseif ($updated) {
-    Write-Line "$updated addon(s) updated. Old copies are in $backup (run with -Restore to undo)." Green
+    Write-Line "$updated addon(s) updated.$(if (Test-Path -LiteralPath $backup) { " Old copies are in $backup (run with -Restore to undo)." })" Green
     if ($wowOpen) { Write-Line 'WoW is open - type /reload in game to load the new versions.' Yellow }
 }
 else              { Write-Line 'Everything is up to date.' Green }

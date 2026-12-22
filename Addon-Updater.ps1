@@ -70,7 +70,7 @@ $mascot.Location = New-Object Drawing.Point(14, 8)
 $mascot.SizeMode = 'Zoom'
 $mascot.BackColor = [Drawing.Color]::Transparent
 $pngFile = Join-Path $art 'icon.png'
-if (Test-Path -LiteralPath $pngFile) { $mascot.Image = [Drawing.Image]::FromFile($pngFile) }
+if (Test-Path -LiteralPath $pngFile) { $mascot.Image = [Drawing.Image]::FromStream((New-Object IO.MemoryStream(,[IO.File]::ReadAllBytes($pngFile)))) }   # from memory: FromFile keeps icon.png locked, and the updater then can't replace it
 $header.Controls.Add($mascot)
 
 $title = New-Object Windows.Forms.Label
@@ -310,6 +310,7 @@ function Invoke-Check {
             $r = Invoke-Background { param($c, $a, $s, $w) Get-AddonStatus $c $a $s $w } @($config, $addon, $state, $work)
             if ($r.firstSeen) { $state[$addon.name] = $r.latest.version; Save-State $state }
             $results[$addon.name] = $r
+            if ([bool]$row.Cells['On'].Value -eq [bool]$addon.hold) { $row.Cells['On'].Value = -not $addon.hold }   # the check finished a cut-off undo
             Set-RowStatus $row
         }
     } finally { Set-Busy $false ('Checked ' + (Get-Date -Format 't')) }   # never leave the buttons stuck on busy
