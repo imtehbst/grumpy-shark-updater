@@ -222,6 +222,93 @@ try {
     $msg = Get-Failure { Expand-Release @{ version = 'bad'; url = (Get-Url $bad); file = 'bad.zip' } (New-WorkFolder) }
     Check ($msg -like 'download has an unsafe file path:*') 'Expand-Release runs the guard before unpacking'
     Check (-not (Get-ChildItem -LiteralPath (Join-Path $box 'temp dir') -Recurse -Filter 'escaped.txt')) 'nothing from the bad zip was unpacked'
+
+    # ---------- failed updates, undo and missing addons ----------
+    # An unzip that stops halfway (two entries with one name): the half must not pass for ready next time.
+    $half = Join $box 'half.zip'; New-Zip $half 'Addon/Addon.toc', 'Addon/Addon.toc', 'Addon/Late.lua'
+    $l = @{ version = 'half'; url = (Get-Url $half); file = 'half.zip' }; $work = New-WorkFolder
+    Check ((Get-Failure { Expand-Release $l $work }) -ne '') 'an unzip that fails halfway is an error'
+    Check (-not (Get-ChildItem -LiteralPath $work -Directory)) 'and leaves no half-unpacked folder behind'
+    Check ((Get-Failure { Expand-Release $l $work }) -ne '') 'so the second try fails too instead of using the half'
+
+    # A file in use, on any system: moves TO or FROM the folders named in $script:stuck fail.
+    function Move-Item {
+        [CmdletBinding()] param([string]$LiteralPath, [string]$Destination, [switch]$Force)
+        if ($script:stuck -and "$LiteralPath|$Destination" -match $script:stuck) { Write-Error 'The file is in use.'; return }
+        Microsoft.PowerShell.Management\Move-Item -LiteralPath $LiteralPath -Destination $Destination -Force:$Force
+    }
+    function Ver($dir, $name) { (Get-TocVersion (Join-Path $dir $name)) -replace '^## Version: ' }
+    $ap = Join $box 'WoW3' 'AddOns'; $sep = '[\\/]'
+    foreach ($f in 'TwoA', 'TwoB') { New-Toc (Join $ap $f) '## Version: old' }
+    $a = [pscustomobject]@{ name = 'Two'; source = 'github'; folder = 'TwoA'; folders = @('TwoA', 'TwoB'); hold = $false }
+    $cf = [pscustomobject]@{ addonsPath = $ap; flavor = 'forever'; addons = @($a) }
+    $two = Join $box 'two.zip'; New-Zip $two 'TwoA/TwoA.toc', 'TwoB/TwoB.toc'
+    $l = @{ version = '2'; url = (Get-Url $two); file = 'two.zip' }; $work = New-WorkFolder
+    New-Item -ItemType Directory $BackupRoot -Force | Out-Null
+    $b1 = Join $BackupRoot '2026-01-01_000000'
+    $script:stuck = "AddOns${sep}TwoB\|"   # the old TwoB can't be moved out
+    Check ((Get-Failure { Install-Addon $cf $a $l $work $b1 }) -eq 'The file is in use.') 'a file in use: the update fails and says why'
+    Check ((Ver $ap 'TwoA') -eq 'old' -and (Ver $ap 'TwoB') -eq 'old') 'both folders keep the old version'
+    Check (-not (Test-Path -LiteralPath $b1)) 'a failed update leaves no empty backup behind'
+    $script:stuck = ''
+    Install-Addon $cf $a $l $work $b1 | Out-Null
+    Check ((Ver $ap 'TwoA') -eq 'new' -and (Ver $ap 'TwoB') -eq 'new') 'trying again in the same session installs every folder'
+    Check ((Ver $b1 'TwoA') -eq 'old' -and (Ver $b1 'TwoB') -eq 'old') 'and backs up every old one'
+
+    foreach ($case in @(@{ what = 'the current folder is in use'; stuck = "AddOns${sep}TwoB\|" }, @{ what = "the old folder can't go in"; stuck = "000000${sep}TwoB\|" })) {
+        $script:stuck = $case.stuck
+        $msg = Get-Failure { Restore-LastBackup $cf }
+        Check ($msg -like '*in use*Nothing was changed*') "undo when $($case.what): says so"
+        Check ((Ver $ap 'TwoA') -eq 'new' -and (Ver $ap 'TwoB') -eq 'new') "undo when $($case.what): the current version stays"
+        Check ((Ver $b1 'TwoA') -eq 'old' -and (Ver $b1 'TwoB') -eq 'old' -and -not $a.hold) "undo when $($case.what): the backup stays"
+        Check (-not (Get-ChildItem -LiteralPath $app -Filter 'undo-*')) "undo when $($case.what): no leftovers"
+    }
+    $script:stuck = ''
+    $names = @(Restore-LastBackup $cf)
+    Check ($names.Count -eq 2 -and (Ver $ap 'TwoA') -eq 'old' -and (Ver $ap 'TwoB') -eq 'old' -and $a.hold) 'undo then works, and switches updates off'
+    Check (-not (Test-Path -LiteralPath $b1) -and -not (Get-ChildItem -LiteralPath $app -Filter 'undo-*')) 'the used backup and the set-aside copy are gone'
+
+    # Uninstalled by hand: shown as missing, never put back by an update.
+    function Get-Latest($config, $addon) { $l }
+    $a.hold = $false
+    Check ((Get-AddonStatus $cf $a @{ Two = '1' } $work).status -eq 'update') 'an addon that is there is offered its update'
+    Remove-Item -LiteralPath (Join $ap 'TwoA') -Recurse
+    Check ((Get-AddonStatus $cf $a @{ Two = '1' } $work).status -eq 'update') 'one of its two folders left: still offered (the update repairs it)'
+    Remove-Item -LiteralPath (Join $ap 'TwoB') -Recurse
+    foreach ($s in @{ Two = '1' }, @{ Two = '2' }) { Check ((Get-AddonStatus $cf $a $s $work).status -eq 'missing') "all its folders gone, remembered version '$($s.Two)': missing" }
+    Check ((Get-AddonStatus $cf $a @{} $work).status -eq 'update') 'nothing remembered (a new AddOns folder was picked): offered again'
+    $link = [pscustomobject]@{ name = 'Two'; source = 'github'; folder = 'two-repo'; hold = $false }
+    Check ((Get-AddonStatus $cf $link @{} $work).status -eq 'update') 'an addon just added by link, never installed: still offered'
+    Check ((Get-AddonStatus $cf $link @{ Two = '1' } $work).status -eq 'missing') 'added by link, installed before, now gone: missing'
+    New-Toc (Join $ap 'TwoB') '## Version: nover'
+    Check ((Get-AddonStatus $cf $link @{ Two = '2' } $work).status -eq 'current') "added by link under a repo name that isn't its folder name: not called missing"
+    Remove-Item function:Move-Item
+
+    # The window's rows after a click on a column header: each must still act on its own addon.
+    foreach ($name in 'Add-AddonRow', 'Get-AddonRow', 'Set-RowStatus', 'Remove-Tracked', 'Get-InstalledText') {
+        . ([scriptblock]::Create($ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }.GetNewClosure(), $true).Extent.Text))
+    }
+    function Update-Summary {}
+    class FakeRows : Collections.ArrayList {   # stands in for the window's list
+        [int] Add($on, $addon, $installed, $latest, $status) {
+            $cells = @{ On = $on; Addon = $addon; Installed = $installed; Latest = $latest; Status = $status }
+            foreach ($c in @($cells.Keys)) { $cells[$c] = [pscustomobject]@{ Value = $cells[$c]; ToolTipText = ''; Style = [pscustomobject]@{ ForeColor = '' } } }
+            $this.Insert($this.Count, [pscustomobject]@{ Tag = $null; Cells = $cells })
+            return $this.Count - 1
+        }
+    }
+    $rows = [FakeRows]::new()
+    $grid = @{ Rows = $rows }; $status = @{}; $state = @{}; $results = @{}
+    $config = [pscustomobject]@{ addonsPath = $ap; addons = @('Cee', 'Ay', 'Bee' | ForEach-Object { [pscustomobject]@{ name = $_; folder = $_; hold = $false } }) }
+    foreach ($x in $config.addons) { Add-AddonRow $x; $results[$x.name] = @{ status = 'current'; latest = @{ version = "v-$($x.name)" } } }
+    $results['Bee'] = @{ status = 'missing'; message = 'gone' }; $state['Bee'] = '5'
+    $rows.Reverse()   # as a sort would shuffle them
+    foreach ($x in $config.addons) { Set-RowStatus (Get-AddonRow $x) }
+    Check (-not ($rows | Where-Object { $_.Tag.name -ne $_.Cells['Addon'].Value })) 'sorted list: every row still carries its own addon'
+    $bee = $rows | Where-Object { $_.Cells['Addon'].Value -eq 'Bee' }
+    Check ($bee.Cells['Status'].Value -eq 'Not installed' -and $bee.Cells['Installed'].Value -eq 'not installed') 'sorted list: the missing addon reads Not installed on its own row'
+    Remove-Tracked ($rows | Where-Object { $_.Cells['Addon'].Value -eq 'Cee' })
+    Check (($config.addons.name -join ',') -eq 'Ay,Bee' -and ($rows.Tag.name -join ',') -eq 'Bee,Ay') 'sorted list: Stop tracking removes the addon that was clicked'
 } finally {
     $env:TEMP = $oldTemp
     Remove-Item -LiteralPath $box -Recurse -Force -ErrorAction SilentlyContinue
