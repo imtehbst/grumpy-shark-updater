@@ -111,7 +111,28 @@ function Install-AppUpdate($u, $dest = $Root) {
         [IO.Compression.ZipFile]::ExtractToDirectory($zip, "$w\x")
         $top = @(Get-ChildItem -LiteralPath "$w\x" -Directory)[0]   # GitHub wraps the files in one owner-repo-sha folder
         if (-not $top -or -not (Test-Path -LiteralPath (Join-Path $top.FullName 'UpdaterCore.ps1'))) { throw "That download isn't Grumpy Shark Updater." }
-        Get-ChildItem -LiteralPath $top.FullName -Force | Copy-Item -Destination $dest -Recurse -Force   # each item by its literal path (Copy-Item 'dir\*' reads [ ] in dir as a pattern)
+        # All or nothing here too: stop before the first file if one is in use, and keep the old files to put back if copying fails.
+        $old = Join-Path $w 'old'; $files = @(Get-ChildItem -LiteralPath $top.FullName -Recurse -File -Force)
+        foreach ($f in $files) {
+            $rel = $f.FullName.Substring($top.FullName.Length + 1); $now = Join-Path $dest $rel
+            if (-not [IO.File]::Exists($now)) { continue }
+            if (-not (Get-Item -LiteralPath $now -Force).IsReadOnly) {
+                try { [IO.File]::Open($now, 'Open', 'Write', 'ReadWrite').Dispose() }
+                catch { throw "$rel is in use by another program, so nothing was changed. Close it and try again." }
+            }
+            $copy = Join-Path $old $rel
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($copy))
+            [IO.File]::Copy($now, $copy)
+        }
+        # Each item by its literal path (Copy-Item 'dir\*' reads [ ] in dir as a pattern). VERSION last: cut off before it, the update is offered again.
+        try { Get-ChildItem -LiteralPath $top.FullName -Force | Sort-Object { $_.Name -eq 'VERSION' } | Copy-Item -Destination $dest -Recurse -Force -ErrorAction Stop }
+        catch {
+            $why = $_.Exception.Message; $back = $true
+            if (Test-Path -LiteralPath $old) {
+                foreach ($x in Get-ChildItem -LiteralPath $old -Force) { try { Copy-Item -LiteralPath $x.FullName -Destination $dest -Recurse -Force -ErrorAction Stop } catch { $back = $false } }
+            }
+            throw "$why $(if ($back) { 'The old version was put back.' } else { "Some files couldn't be put back, so download the updater again and unzip it over this folder." })"
+        }
     } finally { Remove-Item -LiteralPath $w -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
@@ -264,13 +285,14 @@ function Expand-Release($latest, $work) {
     $out = Join-Path $work "$ver~$([IO.Path]::GetFileNameWithoutExtension($name))"
     $zip = "$out.zip"
     # Install moves the unpacked folders out, so an empty cache means "download again".
-    if (-not (Test-Path -LiteralPath $out) -or -not (Get-ChildItem -LiteralPath $out -Directory)) {
+    Repair-Leftovers $out
+    if (-not (Test-Path -LiteralPath $out) -or -not (Get-AddonDirs $out)) {
         $c = New-WebClient; $null = Wait-Task $c.DownloadFileTaskAsync($latest.url, $zip) $c $zip   # its result is an empty value that would join the folder list
         Assert-SafeZip $zip
         try { [IO.Compression.ZipFile]::ExtractToDirectory($zip, $out) }   # 3x faster than Expand-Archive; Assert-SafeZip loaded the assembly
         catch { Remove-Item -LiteralPath $out -Recurse -Force -ErrorAction SilentlyContinue; throw }   # half unpacked would pass for ready next time
     }
-    $folders = @(Get-ChildItem -LiteralPath $out -Directory)
+    $folders = @(Get-AddonDirs $out)
     if (-not $folders) { throw 'download had no addon folders' }
     return $folders
 }
@@ -291,6 +313,8 @@ function Test-AddonGone($config, $addon, $known, $latest, $work) {
     $recorded = @($addon.folders | Where-Object { $_ })
     $dirs = @(@($addon.folder) + $recorded | Where-Object { $_ })
     if (-not $dirs -or -not $known -or (& $here $dirs)) { return $false }
+    Repair-Leftovers $config.addonsPath   # cut off halfway through a move? put it back rather than call it gone
+    if (& $here $dirs) { return $false }
     if ($recorded) { return $true }
     # An addon added by link only has a guessed folder name until its first update: ask the release for the real ones.
     return -not (& $here @(Expand-Release $latest $work | ForEach-Object { $_.Name }))
@@ -324,97 +348,225 @@ function Get-AddonStatus($config, $addon, $state, $work) {
     return @{ status = 'update'; latest = $latest }
 }
 
+# ---------- moving addon folders ----------
+# Move-Item must not be used on addon folders: when a file inside is open it moves the others one by one and stops,
+# leaving the folder split in two. Move-Folder either moves the whole folder or changes nothing.
+#
+# While it works, folders can carry a side name next to where they belong. WoW ignores those (it only loads a folder
+# holding a .toc of the same name) and so does the updater; Repair-Leftovers tidies up any that stay behind:
+#   .gsu-k<process>-<id>~<name>   the whole folder <name>, on its way out: put back if <name> is missing
+#   .gsu-d<process>-<id>          junk: a copy that isn't finished, or an old folder being deleted
+$script:SidePattern = '.gsu-*'
+$script:MoveTries   = 10       # antivirus can hold just-written files for a moment: 10 tries, 3 s in all
+$script:AlwaysCopy  = $false   # tests only: act as if every move goes to another drive
+
+# .NET has its own idea of the current folder, so it gets full paths only.
+function Get-FullPath($path) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path).TrimEnd('\', '/') }
+
+function New-SideName($dir, $name = '') {
+    $id = "$PID-" + [guid]::NewGuid().ToString('N').Substring(0, 6)
+    Join-Path $dir $(if ($name) { ".gsu-k$id~$name" } else { ".gsu-d$id" })
+}
+
+# Every folder rename goes through here. Windows does it in one step: if any file inside is open it fails with nothing moved.
+function Rename-Folder($from, $to) { [IO.Directory]::Move($from, $to) }
+
+function Rename-FolderRetry($from, $to) {
+    for ($i = 1; $true; $i++) {
+        try { Rename-Folder $from $to; return }
+        catch { if ($i -ge $script:MoveTries) { throw }; Start-Sleep -Milliseconds 300 }
+    }
+}
+
+function Test-FolderLink($info) {
+    ($info.Attributes -band [IO.FileAttributes]::ReparsePoint) -and (Get-Item -LiteralPath $info.FullName -Force).LinkType -in 'Junction', 'SymbolicLink'
+}
+
+# Copies a folder's contents, hidden and read-only files included. Any problem is an error.
+function Copy-FolderTree([string]$from, [string]$to) {
+    if (Test-FolderLink (New-Object IO.DirectoryInfo $from)) { throw "$(Split-Path $from -Leaf) is a link to another folder, and links can't be moved to another drive." }
+    [void][IO.Directory]::CreateDirectory($to)
+    foreach ($x in (New-Object IO.DirectoryInfo $from).GetFileSystemInfos()) {
+        $dest = Join-Path $to $x.Name
+        if ($x -is [IO.DirectoryInfo]) { Copy-FolderTree $x.FullName $dest } else { [IO.File]::Copy($x.FullName, $dest) }
+    }
+}
+
+# One line per file (path and size) and folder, to compare a copy with its original.
+function Get-FolderTree([string]$dir, [string]$at = '') {
+    foreach ($x in (New-Object IO.DirectoryInfo $dir).GetFileSystemInfos() | Sort-Object Name) {
+        if ($x -is [IO.DirectoryInfo]) { "$at$($x.Name)/"; Get-FolderTree $x.FullName "$at$($x.Name)/" } else { "$at$($x.Name) $($x.Length)" }
+    }
+}
+
+# Moves a folder, to another drive too. If it throws, the folder is still whole at $from and nothing is at $to.
+# (Only if even the way back is blocked does it stay under its side name; the error then says where.)
+function Move-Folder([string]$from, [string]$to) {
+    $from = Get-FullPath $from; $to = Get-FullPath $to
+    $name = Split-Path $from -Leaf; $fromDir = [IO.Path]::GetDirectoryName($from); $toDir = [IO.Path]::GetDirectoryName($to)
+    if (-not [IO.Directory]::Exists($from)) { throw "The folder $from isn't there." }
+    if (-not [IO.Directory]::Exists($toDir)) { throw "The folder $toDir isn't there." }
+    if (Test-Path -LiteralPath $to) { throw "$to is already there." }
+
+    if (-not $script:AlwaysCopy) { try { Rename-Folder $from $to; return } catch { } }   # in use, or another drive: the next step tells which
+
+    # Step aside on the same drive first. A file in use stops it here, before anything is copied.
+    $keep = New-SideName $fromDir $name
+    try { Rename-FolderRetry $from $keep }
+    catch { throw "$name couldn't be moved, most likely because a file in it is open in another program. Close WoW and anything else using it, then try again. (Windows says: $($_.Exception.GetBaseException().Message))" }
+    $part = New-SideName $toDir
+    try {
+        Copy-FolderTree $keep $part
+        if ((@(Get-FolderTree $keep) -join "`n") -cne (@(Get-FolderTree $part) -join "`n")) { throw 'the copy came out different from the original.' }
+        Rename-FolderRetry $part $to
+    } catch {
+        $why = "$name couldn't be copied to ${toDir}: $($_.Exception.GetBaseException().Message)"
+        Remove-Item -LiteralPath $part -Recurse -Force -ErrorAction SilentlyContinue
+        try { Rename-FolderRetry $keep $from } catch { throw "$why It is whole, but is now called $keep" }
+        throw $why
+    }
+    Remove-Folder $keep
+}
+
+# Deletes a folder. It gets a junk name first, so one that can't be deleted completely never passes for an addon or a backup.
+# Never throws: what stays behind is only junk.
+function Remove-Folder($path) {
+    if (-not (Test-Path -LiteralPath $path)) { return }
+    $path = Get-FullPath $path
+    $junk = New-SideName ([IO.Path]::GetDirectoryName($path))
+    try { Rename-FolderRetry $path $junk } catch { return }
+    Remove-Item -LiteralPath $junk -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# Tidies side names left in $dir by a crash or a locked file. Leaves those of another updater that is running now.
+function Repair-Leftovers($dir) {
+    foreach ($d in @(Get-ChildItem -LiteralPath $dir -Directory -Force -Filter $script:SidePattern -ErrorAction SilentlyContinue)) {
+        if ($d.Name -notmatch '^\.gsu-[kd](\d+)-[0-9a-f]+(~(.+))?$') { continue }
+        $name = $Matches[3]; $owner = [int]$Matches[1]
+        if ($owner -ne $PID -and (Get-Process -Id $owner -ErrorAction SilentlyContinue).ProcessName -match 'powershell|pwsh') { continue }
+        if ($name -and -not (Test-Path -LiteralPath (Join-Path $dir $name))) {
+            try { Rename-Folder $d.FullName (Join-Path $d.Parent.FullName $name) } catch { }
+        } elseif ($name) { Remove-Folder $d.FullName }
+        else { Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+# The addon folders in $dir, without side names.
+function Get-AddonDirs($dir) { Get-ChildItem -LiteralPath $dir -Directory | Where-Object { $_.Name -notlike $script:SidePattern } }
+
+# True when there is any file in $dir. A folder that can't be read counts as having files, so it is never taken for empty.
+function Test-HasFiles($dir) {
+    try { foreach ($f in [IO.Directory]::EnumerateFiles((Get-FullPath $dir), '*', 'AllDirectories')) { return $true }; return $false }
+    catch { return $true }
+}
+
 # Installs one addon's latest release; old folders go into $backup. Returns the folder names.
+# All or nothing: every old folder is moved out before any new one goes in, and if one can't be moved everything goes back,
+# so a multi-folder addon (DBM, Questie) is never left mixing new and old versions.
 function Install-Addon($config, $addon, $latest, $work, $backup) {
     $folders = Expand-Release $latest $work
-    # If any folder can't go in, put back every folder of this addon swapped so far, so a multi-folder addon
-    # (DBM, Questie) is never left mixing new and old versions.
-    $done = @()
-    try {
-        foreach ($f in $folders) {
-            $target = Join-Path $config.addonsPath $f.Name
-            $saved = Join-Path $backup $f.Name
-            $step = @{ target = $target; saved = $saved; from = $f.FullName; moved = $false; placing = $false; placed = $false }
-            $done += $step
-            if (Test-Path -LiteralPath $target) {
-                New-Item -ItemType Directory $backup -Force | Out-Null
-                if (Test-Path -LiteralPath $saved) { Remove-Item -LiteralPath $saved -Recurse -Force }
-                Move-Item -LiteralPath $target -Destination $saved -ErrorAction Stop
-                $step.moved = $true
-            }
-            $step.placing = $true   # only from here on is whatever sits at $target ours to clear
-            Move-Item -LiteralPath $f.FullName -Destination $target -ErrorAction Stop
-            $step.placed = $true
-        }
-    } catch {
-        [array]::Reverse($done)
-        foreach ($s in $done) {
-            # New folders go back to the unpacked copy, or a retry would find it short and install only the rest.
-            if ($s.placed) { Move-Item -LiteralPath $s.target -Destination $s.from -ErrorAction SilentlyContinue }
-            # A failed Move-Item can leave a partial copy at the target, so clear it before the old one goes back.
-            if ($s.placing -and (Test-Path -LiteralPath $s.target)) { Remove-Item -LiteralPath $s.target -Recurse -Force -ErrorAction SilentlyContinue }
-            if ($s.moved) { Move-Item -LiteralPath $s.saved -Destination $s.target -ErrorAction SilentlyContinue }
-        }
-        # An empty backup would count as one of the last few and push out a good one.
-        if ((Test-Path -LiteralPath $backup) -and -not (Get-ChildItem -LiteralPath $backup -Force)) { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }
-        throw
-    }
-
-    # Folders this addon installed last time but no longer ships: move them to the backup too (undo brings them back).
-    # Only folders recorded from our own earlier install, and never one another tracked addon claims.
     $new = @($folders.Name)
+    Repair-Leftovers $config.addonsPath
+    $steps = @(foreach ($f in $folders) { @{ name = $f.Name; from = $f.FullName } })
+    # Folders this addon installed last time but no longer ships go to the backup too (undo brings them back).
+    # Only folders recorded from our own earlier install, and never one another tracked addon claims.
     $others = @($config.addons | Where-Object { $_.name -ne $addon.name } | ForEach-Object { $_.folder; $_.folders } | Where-Object { $_ })
     foreach ($old in @($addon.folders | Where-Object { $_ })) {
-        $path = Join-Path $config.addonsPath $old
-        if ($new -notcontains $old -and $others -notcontains $old -and (Test-Path -LiteralPath $path)) {
+        if ($new -notcontains $old -and $others -notcontains $old) { $steps += @{ name = $old; from = $null } }
+    }
+    foreach ($s in $steps) {
+        $s.target = Join-Path $config.addonsPath $s.name; $s.saved = Join-Path $backup $s.name; $s.moved = $false; $s.placed = $false
+        $s.had = Test-Path -LiteralPath $s.target
+        # Already backed up in this same update (two addons sharing a folder)? That one is the version to keep.
+        if (Test-Path -LiteralPath $s.saved) { $s.saved = Join-Path $work ('replaced-' + [guid]::NewGuid().ToString('N')) }
+    }
+    try {
+        foreach ($s in $steps | Where-Object { $_.had }) {
             New-Item -ItemType Directory $backup -Force | Out-Null
-            Move-Item -LiteralPath $path -Destination (Join-Path $backup $old) -Force
+            Move-Folder $s.target $s.saved
+            $s.moved = $true
         }
+        foreach ($s in $steps | Where-Object { $_.from }) {
+            Move-Folder $s.from $s.target
+            $s.placed = $true
+        }
+    } catch {
+        $why = $_.Exception.Message
+        # New folders go back to the unpacked copy, or a retry would find it short and install only the rest.
+        foreach ($s in $steps | Where-Object { $_.placed }) { try { Move-Folder $s.target $s.from; $s.placed = $false } catch { } }
+        foreach ($s in $steps | Where-Object { $_.moved -and -not $_.placed }) { try { Move-Folder $s.saved $s.target; $s.moved = $false } catch { } }
+        Repair-Leftovers $config.addonsPath
+        # An empty backup would count as one of the last few and push out a good one.
+        if ((Test-Path -LiteralPath $backup) -and -not (Test-HasFiles $backup)) { Remove-Folder $backup }
+        $stuck = @($steps | Where-Object { $_.placed -or ($_.had -and -not (Test-Path -LiteralPath $_.target)) })
+        if (-not $stuck) { throw "$why $(if ($steps | Where-Object { $_.had }) { 'Your old version is still installed.' } else { 'Nothing was installed.' })" }
+        $why += " These folders couldn't be put back: $($stuck.name -join ', ')."
+        if ($stuck | Where-Object { $_.moved }) { $why += " Their old version is safe in $(Split-Path @($stuck | Where-Object { $_.moved })[0].saved -Parent). Close WoW and click Undo last update to put it back." }
+        throw $why
     }
     $addon | Add-Member -NotePropertyName folders -NotePropertyValue $new -Force
     Save-Config $config
     return $new
 }
 
+# Backups that hold something, newest first. An empty one (left by a failed update) doesn't count.
+function Get-Backups {
+    Repair-Leftovers $BackupRoot
+    foreach ($b in @(Get-ChildItem -LiteralPath $BackupRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike $script:SidePattern } | Sort-Object Name -Descending)) {
+        Repair-Leftovers $b.FullName
+        if (Get-AddonDirs $b.FullName | Where-Object { Test-HasFiles $_.FullName }) { $b }
+    }
+}
+
 function Remove-OldBackups {
-    Get-ChildItem -LiteralPath $BackupRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending |
-        Select-Object -Skip $KeepBackups | Remove-Item -Recurse -Force
+    # Count only backups without an empty folder in them, so a bad one never pushes out a good one.
+    $good = 0
+    foreach ($b in @(Get-Backups)) {
+        if ($good -ge $KeepBackups) { Remove-Folder $b.FullName }
+        elseif (-not (Get-AddonDirs $b.FullName | Where-Object { -not (Test-HasFiles $_.FullName) })) { $good++ }
+    }
+    Get-ChildItem -LiteralPath $BackupRoot -Directory -ErrorAction SilentlyContinue | Where-Object { -not (Test-HasFiles $_.FullName) } | ForEach-Object { Remove-Folder $_.FullName }
 }
 
 # Puts the newest backup's folders back. Returns the folder names restored (empty if no backup).
 # All or nothing: the current folders are set aside first, and if any folder can't be swapped everything goes back as it was.
 function Restore-LastBackup($config) {
-    $last = Get-ChildItem -LiteralPath $BackupRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+    $last = Get-Backups | Select-Object -First 1
     if (-not $last) { return @() }
-    $names = @(); $done = @()
-    $aside = Join-Path $Root ('undo-' + [guid]::NewGuid().ToString('N'))   # not in backups: it would count as one
+    Repair-Leftovers $config.addonsPath
+    $steps = @(foreach ($dir in Get-AddonDirs $last.FullName) {
+        $target = Join-Path $config.addonsPath $dir.Name
+        # Set aside next to where it was: same drive, so nothing needs copying.
+        @{ name = $dir.Name; saved = $dir.FullName; target = $target; aside = (New-SideName $config.addonsPath $dir.Name); had = (Test-Path -LiteralPath $target); moved = $false; placed = $false }
+    })
+    # Half a backup (versions up to 1.0.9 could leave one) must not replace a working addon.
+    $bad = @($steps | Where-Object {
+        -not (Test-HasFiles $_.saved) -or
+        ((Get-ChildItem -LiteralPath $_.target -Filter *.toc -ErrorAction SilentlyContinue) -and -not (Get-ChildItem -LiteralPath $_.saved -Filter *.toc))
+    })
+    if ($bad) { throw "The last backup is missing files for $($bad.name -join ', '), so it wasn't used and nothing was changed. To undo the update before it instead, delete $($last.FullName) and try again." }
     try {
-        foreach ($dir in Get-ChildItem -LiteralPath $last.FullName -Directory) {
-            $step = @{ target = (Join-Path $config.addonsPath $dir.Name); aside = (Join-Path $aside $dir.Name); saved = $dir.FullName; moved = $false; placed = $false }
-            $done += $step
-            if (Test-Path -LiteralPath $step.target) {
-                New-Item -ItemType Directory $aside -Force | Out-Null
-                Move-Item -LiteralPath $step.target -Destination $step.aside -ErrorAction Stop
-                $step.moved = $true
-            }
-            Move-Item -LiteralPath $step.saved -Destination $step.target -ErrorAction Stop
-            $step.placed = $true
-            $names += $dir.Name
-        }
+        foreach ($s in $steps | Where-Object { $_.had }) { Move-Folder $s.target $s.aside; $s.moved = $true }
+        foreach ($s in $steps) { Move-Folder $s.saved $s.target; $s.placed = $true }
     } catch {
         $why = $_.Exception.Message
-        [array]::Reverse($done)
-        foreach ($s in $done) {
-            if ($s.placed) { Move-Item -LiteralPath $s.target -Destination $s.saved -ErrorAction SilentlyContinue }
-            # Something still at the target? Leave the set-aside copy where it is rather than nest it inside.
-            if ($s.moved -and -not (Test-Path -LiteralPath $s.target)) { Move-Item -LiteralPath $s.aside -Destination $s.target -ErrorAction SilentlyContinue }
+        foreach ($s in $steps | Where-Object { $_.placed }) { try { Move-Folder $s.target $s.saved; $s.placed = $false } catch { } }
+        foreach ($s in $steps | Where-Object { $_.moved -and -not $_.placed }) { try { Move-Folder $s.aside $s.target; $s.moved = $false } catch { } }
+        Repair-Leftovers $last.FullName; Repair-Leftovers $config.addonsPath
+        $old  = @($steps | Where-Object { $_.placed })
+        $lost = @($steps | Where-Object { -not $_.placed -and $_.had -and -not (Test-Path -LiteralPath $_.target) })
+        if (-not $old -and -not $lost) { throw "$why Nothing was changed and your backup is still there." }
+        if ($old) { $why += " These folders are on the old version now: $($old.name -join ', ')." }
+        foreach ($s in $lost) {
+            $why += " $($s.name) couldn't be put back"
+            $side = Get-ChildItem -LiteralPath $config.addonsPath -Directory -Force -Filter ".gsu-k*~$($s.name)" -ErrorAction SilentlyContinue | Select-Object -First 1
+            $why += if ($side) { "; it is safe in $($side.FullName)." } else { '.' }
         }
-        if ((Test-Path -LiteralPath $aside) -and (Get-ChildItem -LiteralPath $aside -Force)) { throw "$why Some folders couldn't be put back; they are safe in $aside" }
-        Remove-Item -LiteralPath $aside -Force -ErrorAction SilentlyContinue
-        throw "$why Nothing was changed and your backup is still there. Close anything using the AddOns folder and try again."
+        throw "$why Close WoW and try Undo again."
     }
-    Remove-Item -LiteralPath $aside -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $last.FullName -Recurse -Force
+    foreach ($s in $steps | Where-Object { $_.moved }) { Remove-Folder $s.aside }
+    $names = @($steps | ForEach-Object { $_.name })
+    Remove-Folder $last.FullName
     Remove-Item -LiteralPath $StatePath -ErrorAction SilentlyContinue   # next check re-reads versions from the TOC files
     # Switch the restored addons' updates off, or the next "Update now" reinstalls the version just undone.
     foreach ($a in $config.addons) {
@@ -459,7 +611,7 @@ function Find-NewAddons($config) {
 
     $found = [ordered]@{}
     if (-not $config.addonsPath) { return @() }   # no AddOns folder picked yet (a bare Get-ChildItem would list the current folder instead)
-    foreach ($dir in Get-ChildItem -LiteralPath $config.addonsPath -Directory) {
+    foreach ($dir in Get-AddonDirs $config.addonsPath) {
         if ($trackedDirs -contains $dir.Name) { continue }
         $cid = Get-TocField $dir.FullName 'X-Curse-Project-ID'
         # curseId may be a list: one download can hold folders from several CurseForge projects.
@@ -534,7 +686,7 @@ function Find-CurseforgeFolder($config, $id) {
         if ($k) { return @{ name = $k.name; folder = $k.folder } }
     }
     if ($config.addonsPath -and (Test-Path -LiteralPath $config.addonsPath)) {
-        foreach ($dir in Get-ChildItem -LiteralPath $config.addonsPath -Directory | Sort-Object { $_.Name.Length }) {
+        foreach ($dir in Get-AddonDirs $config.addonsPath | Sort-Object { $_.Name.Length }) {
             if ((Get-TocField $dir.FullName 'X-Curse-Project-ID') -eq [string]$id) {
                 $title = Format-TocTitle (Get-TocField $dir.FullName 'Title')
                 return @{ name = $(if ($title) { $title } else { $dir.Name }); folder = $dir.Name }

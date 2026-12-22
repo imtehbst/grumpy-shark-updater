@@ -70,7 +70,7 @@ $mascot.Location = New-Object Drawing.Point(14, 8)
 $mascot.SizeMode = 'Zoom'
 $mascot.BackColor = [Drawing.Color]::Transparent
 $pngFile = Join-Path $art 'icon.png'
-if (Test-Path -LiteralPath $pngFile) { $mascot.Image = [Drawing.Image]::FromFile($pngFile) }
+if (Test-Path -LiteralPath $pngFile) { $mascot.Image = [Drawing.Image]::FromStream((New-Object IO.MemoryStream(,[IO.File]::ReadAllBytes($pngFile)))) }   # from memory: FromFile keeps icon.png locked, and the updater then can't replace it
 $header.Controls.Add($mascot)
 
 $title = New-Object Windows.Forms.Label

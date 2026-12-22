@@ -3,6 +3,8 @@ addons.json
 addons.json.bak
 state.json
 backups/
+undo-*/
+.gsu-*/
 removed-wago-addons/
 preview*.png
 
