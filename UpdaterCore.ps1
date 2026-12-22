@@ -465,7 +465,7 @@ function Get-AddonDirs($dir) { Get-ChildItem -LiteralPath $dir -Directory | Wher
 
 # True when there is any file in $dir. A folder that can't be read counts as having files, so it is never taken for empty.
 function Test-HasFiles($dir) {
-    try { foreach ($f in [IO.Directory]::EnumerateFiles((Get-FullPath $dir), '*', 'AllDirectories')) { return $true }; return $false }
+    try { $e = [IO.Directory]::EnumerateFiles((Get-FullPath $dir), '*', 'AllDirectories').GetEnumerator(); try { return $e.MoveNext() } finally { $e.Dispose() } }   # closed at once: an open listing blocks renaming the folder
     catch { return $true }
 }
 
