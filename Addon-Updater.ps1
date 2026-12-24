@@ -270,7 +270,7 @@ function Set-RowStatus($row) {
     switch ($r.status) {
         'current' { $cell.Value = 'Up to date';      $cell.Style.ForeColor = $kelp }
         'missing' { $cell.Value = 'Not installed';   $cell.Style.ForeColor = $muted }
-        'error'   { $cell.Value = "Couldn't check";  $cell.Style.ForeColor = $blood }
+        'error'   { $cell.Value = "Couldn't check (hover for why)"; $cell.Style.ForeColor = $blood }
         'failed'  { $cell.Value = 'Update failed (hover for why)'; $cell.Style.ForeColor = $blood }
         'update'  {
             if ($addon.hold) { $cell.Value = 'Update off (new version out)'; $cell.Style.ForeColor = $muted }

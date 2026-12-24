@@ -434,7 +434,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'UpdaterCore.ps1')
 $script:AlwaysCopy = [bool]$copy; $script:left = $n
 function Step { if (--$script:left -eq 0) { [Diagnostics.Process]::GetCurrentProcess().Kill(); Start-Sleep 60 } }
-foreach ($f in 'Rename-Folder', 'Copy-FolderTree', 'Remove-Folder', 'New-Note', 'Close-Note', 'Save-Config') {
+foreach ($f in 'Rename-Folder', 'Copy-FolderTree', 'Remove-Folder', 'New-Note', 'Close-Note', 'Save-Config', 'Save-State') {
     Set-Item "function:Real-$f" (Get-Item "function:$f").ScriptBlock
     Set-Item "function:$f" ([scriptblock]::Create("Step; Real-$f @args"))
 }
@@ -483,6 +483,7 @@ if ($what -eq 'check')  { Get-AddonStatus $cf $a (Read-State) $work | Out-Null }
             $ok = if ($case.what -eq 'undo') { ($now -eq 'old,old,old,new' -and $a.hold -and -not $st.Two) -or ($now -eq $newSet -and (Whole $bk) -eq $oldSet) }
                 else { $now -eq $newSet -or ($now -eq $oldSet -and $s.status -eq 'update') }
             if (@(Get-ChildItem -LiteralPath $BackupRoot -Recurse -Force -Filter 'unfinished-*')) { $ok = $false }
+            if ($case.what -ne 'undo' -and $now -eq $newSet -and $s.status -ne 'current') { $ok = $false }   # not offered again under the old version
             if ($case.what -eq 'shared' -and (Ver $bk 'TwoA') -ne 'older') { $ok = $false }
             if (-not $ok) { $bad += "step $n`: $now, $($s.status)" }
             if ($now -eq $oldSet) {   # and the update can simply be done again
@@ -533,7 +534,43 @@ if ($what -eq 'check')  { Get-AddonStatus $cf $a (Read-State) $work | Out-Null }
     foreach ($f in 'TwoA', 'TwoB') { Remove-Folder (Join $ap $f); New-Toc (Join $ap $f) '## Version: 3' }
     [void](Get-AddonStatus $cf $a @{ Two = '1' } $work)
     Check ((Ver $ap 'TwoA') -eq '3' -and (Ver $ap 'TwoB') -eq '3' -and (Whole $bk) -eq $oldSet) 'a newer version installed by hand since then is never replaced, and the backup is kept'
+
+    # A dry run looks and changes nothing, cut-off work included.
+    New-Cut
+    Set-Content -LiteralPath (Join $app 'Update-Addons.ps1') (Get-Content -LiteralPath (Join $src 'Update-Addons.ps1') -Raw)
+    foreach ($d in '2026-06-01', '2026-06-02', '2026-06-03', '2026-06-04') { New-Toc (Join $BackupRoot $d 'Other') '## Version: x' }
+    New-Toc (Join $ap '.gsu-k999999-abc123~TwoB') '## Version: old'
+    $before = @(Get-FolderTree $ap; Get-FolderTree $BackupRoot; [IO.File]::ReadAllText($ConfigPath); [IO.File]::ReadAllText($StatePath)) -join '|'
+    # a made-up source: the dry run stops at "could not check" right after the place where repairs happen
+    Add-Content -LiteralPath (Join $app 'UpdaterCore.ps1') "`nfunction Get-Latest { throw 'no web in tests' }"
+    $out = & $exe -NoProfile -ExecutionPolicy Bypass -File (Join $app 'Update-Addons.ps1') -DryRun 6>&1 | Out-String
+    $after = @(Get-FolderTree $ap; Get-FolderTree $BackupRoot; [IO.File]::ReadAllText($ConfigPath); [IO.File]::ReadAllText($StatePath)) -join '|'
+    Check ($out -like '*was cut off*no web in tests*Dry run finished*' -and $before -ceq $after) 'a dry run repairs nothing, tidies no backups, and says there is cut-off work'
+
+    # The AddOns folder a note is about is gone (WoW moved): the folder in use now carries on, and the old copies stay.
+    New-Cut
+    $wasAt = $ap; $ap = Join $box 'WoW moved' 'AddOns'; New-Toc (Join $ap 'TwoA') '## Version: old'; New-Toc (Join $ap 'TwoB') '## Version: old'
+    [IO.Directory]::Move($wasAt, "$wasAt-gone"); $cf.addonsPath = $ap
+    Check ((Get-AddonStatus $cf $a @{ Two = '1' } $work).status -eq 'update') 'a cut-off update in an AddOns folder that is gone: checks carry on in the new one'
+    Check ((Get-Failure { Restore-LastBackup $cf }) -like "*isn't there now*nothing was changed*$bk*" -and (Whole $bk) -like 'old,old,old,- +unfinished-*' -and (Ver $ap 'TwoA') -eq 'old') 'Undo does not use that backup, and says where it is'
+    $bk2 = Join $BackupRoot '2026-05-03_000000'; $a.folders = @('TwoA', 'TwoB')
+    Install-Addon $cf $a $l (New-WorkFolder) $bk2 | Out-Null
+    Check ((@(Restore-LastBackup $cf) -join ',') -eq 'TwoA,TwoB' -and (Ver $ap 'TwoA') -eq 'old' -and (Whole $bk) -like 'old,old,old,- +unfinished-*') 'a later update there can be undone, and the old backup is left alone'
+    [IO.Directory]::Move("$wasAt-gone", $wasAt); $r = Repair-Unfinished $cf @{}
+    Check ((Whole $wasAt) -eq $oldSet -and -not $r.away -and -not (Test-Path -LiteralPath $bk)) 'and when that AddOns folder is back, its old version is put back'
     ${function:Move-Folder} = $script:realMove
+
+    # Split by version 1.0.9: the file that was open is still in AddOns, the rest is in the backup. Undo must join them.
+    Start-Fresh 'split'
+    New-Item -ItemType Directory (Join $bk 'TwoA' 'Libs') -Force | Out-Null
+    [IO.File]::Move((Join $ap 'TwoA' 'TwoA.toc'), (Join $bk 'TwoA' 'TwoA.toc'))
+    [IO.File]::WriteAllText((Join $bk 'TwoA' 'Libs' 'y.lua'), 'backup'); [IO.File]::WriteAllText((Join $ap 'TwoA' 'Libs' 'y.lua'), 'other')
+    $script:stuck = "AddOns${sep}TwoA$"
+    $msg = Get-Failure { Restore-LastBackup $cf }
+    $script:stuck = ''
+    Check ($msg -like '*Nothing was changed*' -and (Test-Path -LiteralPath (Join $ap 'TwoA' 'Libs' 'x.lua'))) 'split folder, still in use: undo leaves the file where it is'
+    [void](Restore-LastBackup $cf)
+    Check ((Whole $ap) -eq $oldSet -and [IO.File]::ReadAllText((Join $ap 'TwoA' 'Libs' 'y.lua')) -eq 'backup' -and -not (Get-ChildItem -LiteralPath $ap -Recurse -Filter '*.gsu-part')) 'split folder: undo puts it together again, and the backup wins where both have a file'
 
     # Self-update: one file that can't be replaced puts the old files back.
     $self = Join $box 'self'; New-Item -ItemType Directory (Join $self 'art') | Out-Null
