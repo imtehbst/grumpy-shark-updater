@@ -707,7 +707,7 @@ function Copy-Missing([string]$from, [string]$to) {
     foreach ($x in (New-Object IO.DirectoryInfo $from).GetFileSystemInfos()) {
         $dest = Join-Path $to $x.Name
         if ($x -is [IO.DirectoryInfo]) { Copy-Missing $x.FullName $dest }
-        elseif (-not (Test-Path -LiteralPath $dest)) { [IO.File]::Copy($x.FullName, "$dest.gsu-part", $true); [IO.File]::Move("$dest.gsu-part", $dest) }
+        elseif (-not (Test-Path -LiteralPath $dest)) { if (Test-Path -LiteralPath "$dest.gsu-part") { Remove-Item -LiteralPath "$dest.gsu-part" -Force }; [IO.File]::Copy($x.FullName, "$dest.gsu-part"); [IO.File]::Move("$dest.gsu-part", $dest) }
     }
 }
 
