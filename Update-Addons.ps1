@@ -71,7 +71,8 @@ if ($Restore) {
 if (-not $config.addonsPath -or -not (Test-Path -LiteralPath $config.addonsPath)) {
     $found = Find-AddonsPath
     if (-not $found) { Write-Line 'Could not find your WoW Forever AddOns folder. Open the window version once and click Change folder.' Red; return }
-    $config | Add-Member -NotePropertyName addonsPath -NotePropertyValue $found -Force; Save-Config $config
+    $config | Add-Member -NotePropertyName addonsPath -NotePropertyValue $found -Force
+    if (-not $DryRun) { Save-Config $config }
 }
 if (-not $config.addons.Count) { Write-Line 'No addons on your list yet. Open the window version and click Find my addons.' Yellow; return }
 $wowOpen = Test-WowRunning
@@ -79,12 +80,15 @@ $state   = Read-State
 $work    = New-WorkFolder
 $backup  = New-BackupPath
 $updated = 0
-if ($DryRun) { Write-Line "DRY RUN - nothing will be changed`n" Cyan }
+if ($DryRun) {
+    Write-Line "DRY RUN - nothing will be changed`n" Cyan
+    if (Test-Unfinished $config) { Write-Line "An earlier update or undo was cut off. The next real check puts it right first, so this list may be off.`n" Yellow }
+}
 
 try {
     foreach ($addon in $config.addons) {
         $label = $addon.name.PadRight(26)
-        $s = Get-AddonStatus $config $addon $state $work
+        $s = Get-AddonStatus $config $addon $state $work -LookOnly:$DryRun
         switch ($s.status) {
             'error'   { Write-Line "$label could not check: $($s.message)" Red }
             'missing' { Write-Line "$label not installed (folder is gone) - skipped" Yellow }
@@ -111,7 +115,7 @@ try {
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
-Remove-OldBackups
+if (-not $DryRun) { Remove-OldBackups }
 
 Write-Line ''
 if ($DryRun)      { Write-Line 'Dry run finished.' Cyan }
