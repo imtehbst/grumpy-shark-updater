@@ -8,7 +8,7 @@ It downloads updates straight from where the addon authors publish them: **GitHu
 
 ## Install
 
-1. Click the green **Code** button on this page → **Download ZIP**.
+1. Open the [latest release](https://github.com/imtehbst/grumpy-shark-updater/releases/latest) and click **Source code (zip)**.
 2. Unzip it somewhere you'll keep it, for example `Documents\Grumpy Shark Updater`.
 3. Double-click **`Setup.cmd`**. It puts a **Grumpy Shark Updater** shortcut on your desktop.
 4. Open the shortcut. It finds your WoW folder by itself (or click **Change folder**).
