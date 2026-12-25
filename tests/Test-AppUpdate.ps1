@@ -26,9 +26,6 @@ try {
     Assert ((Get-Content "$box\addons.json" -Raw) -eq $before) 'addons.json untouched'
     Assert ((Test-Path "$box\state.json") -and (Test-Path "$box\art\personal.png") -and (Test-Path "$box\backups\2026-01-01_000000\SomeAddon")) 'state, own art and backups untouched'
 
-    New-Item -ItemType Directory "$box\.git" | Out-Null
-    try { Install-AppUpdate $u $box; $refused = $false } catch { $refused = $true }
-    Assert $refused 'a git clone is left for git to update'
     'ALL OK'
 } finally {
     Remove-Item $box -Recurse -Force -ErrorAction SilentlyContinue

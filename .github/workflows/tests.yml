@@ -1,0 +1,22 @@
+# Runs the self-checks that need no internet on Windows PowerShell 5.1 (what players have) for every pull request.
+name: Tests on Windows
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Offline checks
+        shell: powershell
+        run: |
+          $bad = @()
+          foreach ($t in 'Test-Parse', 'Test-Offline', 'Test-Rollback') {
+            powershell -NoProfile -ExecutionPolicy Bypass -File "tests\$t.ps1"
+            if ($LASTEXITCODE -ne 0) { $bad += $t }
+          }
+          if ($bad) { "Failed: $($bad -join ', ')"; exit 1 }
