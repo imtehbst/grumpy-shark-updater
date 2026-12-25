@@ -1,0 +1,26 @@
+# Once a week, checks that GitHub, CurseForge and WoWInterface still answer the way the updater expects,
+# so a change on their side shows up here before friends run into it. GitHub emails the repo's owner when it fails.
+name: Weekly source check
+on:
+  schedule:
+    - cron: '20 15 * * 3'   # Wednesdays, 8:20 AM in BC (UTC-7)
+  workflow_dispatch:
+  pull_request:
+    paths: ['.github/workflows/source-check.yml', 'tests/Test-Sources.ps1']
+permissions:
+  contents: read
+jobs:
+  sources:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the sources (a second try a minute later, in case of a blip)
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-Sources.ps1
+          if ($LASTEXITCODE -ne 0) {
+            Start-Sleep -Seconds 60
+            powershell -NoProfile -ExecutionPolicy Bypass -File tests\Test-Sources.ps1
+            exit $LASTEXITCODE
+          }
