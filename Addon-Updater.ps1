@@ -498,8 +498,6 @@ $btnFind.add_Click({ if (-not $script:busy) { Show-FindDialog } })
 $newVer.add_LinkClicked({
     if ($script:busy) { return }
     $u = $newVer.Tag
-    # A git clone (the developer's copy) updates with git instead: just open the release page.
-    if (Test-Path -LiteralPath (Join-Path $PSScriptRoot '.git')) { Start-Process $u.url; return }
     $ans = [Windows.Forms.MessageBox]::Show("Update Grumpy Shark Updater to $($u.version)?`nYour addon list and backups stay as they are. The window reopens when it's done.", 'Update the updater', 'YesNo', 'Question')
     if ($ans -ne 'Yes') { return }
     Set-Busy $true "Fetching version $($u.version)..."

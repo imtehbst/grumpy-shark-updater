@@ -234,7 +234,7 @@ try {
     Check ($msg -eq '' -and (Get-Content -LiteralPath (Join-Path $sqApp 'VERSION')) -match 'new' -and (Test-Path -LiteralPath (Join $sqApp 'art' 'icon.png'))) "updater in a folder with [ ] in its name updates itself ($msg)"
     Check ((Get-Content -LiteralPath (Join-Path $sqApp 'addons.json') -Raw) -match 'Mine') 'self-update there leaves addons.json alone'
     New-Item -ItemType Directory (Join-Path $sqApp '.git') | Out-Null
-    Check ((Get-Failure { Install-AppUpdate @{ version = '9.9.9'; url = 'h'; zip = (Get-Url $appZip) } $sqApp }) -like '*git clone*') 'a git clone in a folder with [ ] is still spotted and left alone'
+    Check ((Get-Failure { Install-AppUpdate @{ version = '9.9.9'; url = 'h'; zip = (Get-Url $appZip) } $sqApp }) -like '*git*') 'a git clone in a folder with [ ] is still spotted, and the zip is not copied over it'
 
     # ---------- zip path-traversal guard ----------
     $n = 0
@@ -608,6 +608,32 @@ if ($what -eq 'check')  { Get-AddonStatus $cf $a (Read-State) $work | Out-Null }
     Check ($msg -like '*Nothing was changed*' -and (Test-Path -LiteralPath (Join $ap 'TwoA' 'Libs' 'x.lua'))) 'split folder, still in use: undo leaves the file where it is'
     [void](Restore-LastBackup $cf)
     Check ((Whole $ap) -eq $oldSet -and [IO.File]::ReadAllText((Join $ap 'TwoA' 'Libs' 'y.lua')) -eq 'backup' -and -not (Get-ChildItem -LiteralPath $ap -Recurse -Filter '*.gsu-part')) 'split folder: undo puts it together again, and the backup wins where both have a file'
+
+    # Self-update in a git clone: moves to the release's tag with git, and never loses edits made in the clone.
+    if (Get-Command git -CommandType Application -ErrorAction SilentlyContinue) {
+        $pub = Join $box 'published'; $clone = Join $box 'my [clone] copy'
+        New-Item -ItemType Directory $pub | Out-Null
+        function Git($dir, $a) { Invoke-Git $dir "-c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false -c tag.gpgsign=false $a" }
+        function Publish($v) {
+            foreach ($f in 'UpdaterCore.ps1', 'VERSION') { Set-Content -LiteralPath (Join $pub $f) $v }
+            $null = Git $pub 'add -A'; $null = Git $pub "commit -q -m v$v"; $null = Git $pub "tag v$v"
+        }
+        function Have($f) { Get-Content -LiteralPath (Join $clone $f) }
+        $null = Git $pub 'init -q'; Publish '1.0.0'
+        $null = Git $box "clone -q published `"$clone`""
+        Set-Content -LiteralPath (Join $clone 'addons.json') 'my list'
+        Publish '1.0.1'
+        Set-Content -LiteralPath (Join $pub 'VERSION') 'unreleased'; $null = Git $pub 'commit -q -a -m wip'
+        $msg = Get-Failure { Install-AppUpdate @{ version = '1.0.1'; tag = 'v1.0.1' } $clone }
+        Check ($msg -eq '' -and (Have 'VERSION') -eq '1.0.1' -and (Have 'UpdaterCore.ps1') -eq '1.0.1') "git clone: updates itself to the release, not to unreleased work ($msg)"
+        Check ((Have 'addons.json') -eq 'my list' -and -not (Git $clone 'status --porcelain -uno').Trim()) 'git clone: addon list kept, and git sees no stray changes'
+        Publish '1.0.2'
+        Set-Content -LiteralPath (Join $clone 'UpdaterCore.ps1') 'my edit'
+        $msg = Get-Failure { Install-AppUpdate @{ version = '1.0.2'; tag = 'v1.0.2' } $clone }
+        Check ($msg -like 'git said:*' -and (Have 'UpdaterCore.ps1') -eq 'my edit' -and (Have 'VERSION') -eq '1.0.1') "git clone with own edits: refused, nothing changed ($msg)"
+        $msg = Get-Failure { Install-AppUpdate @{ version = '9.9.9'; tag = 'v9.9.9' } $clone }
+        Check ($msg -like 'git said:*') "git clone: a release that can't be fetched says why ($msg)"
+    } else { 'skip  git clone self-update (git is not installed here)' }
 
     # Self-update: one file that can't be replaced puts the old files back.
     $self = Join $box 'self'; New-Item -ItemType Directory (Join $self 'art') | Out-Null

@@ -89,20 +89,57 @@ function Read-Config {
     return $c
 }
 
-# Returns @{ version; url; zip } when GitHub has a newer Grumpy Shark Updater release, else $null. Never throws.
+# Returns @{ version; tag; url; zip } when GitHub has a newer Grumpy Shark Updater release, else $null. Never throws.
 function Get-AppUpdate {
     try {
         $rel = Get-Json "https://api.github.com/repos/$AppRepo/releases/latest"
         $latest = $rel.tag_name -replace '^v', ''
-        if ($AppVersion -and [version]$latest -gt [version]$AppVersion) { return @{ version = $latest; url = $rel.html_url; zip = $rel.zipball_url } }
+        if ($AppVersion -and [version]$latest -gt [version]$AppVersion) { return @{ version = $latest; tag = $rel.tag_name; url = $rel.html_url; zip = $rel.zipball_url } }
     } catch {}
     return $null
 }
 
+function Assert-NotInUse($path, $name) {
+    if ((Get-Item -LiteralPath $path -Force).IsReadOnly) { return }
+    try { [IO.File]::Open($path, 'Open', 'Write', 'ReadWrite').Dispose() }
+    catch { throw "$name is in use by another program, so nothing was changed. Close it and try again." }
+}
+
+# Runs git in a folder without a console window and returns its output. Throws git's own message if it fails.
+function Invoke-Git($dir, [string]$arguments) {
+    $git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $git) { throw "This copy is a git clone, but git wasn't found on this PC." }
+    $i = New-Object Diagnostics.ProcessStartInfo $git.Path, $arguments
+    $i.WorkingDirectory = $dir; $i.UseShellExecute = $false; $i.CreateNoWindow = $true
+    $i.RedirectStandardOutput = $true; $i.RedirectStandardError = $true
+    $i.EnvironmentVariables['GIT_TERMINAL_PROMPT'] = '0'   # fail instead of waiting for a password nobody can type
+    $i.EnvironmentVariables['GIT_CEILING_DIRECTORIES'] = Split-Path $dir -Parent   # never act on a repo further up
+    $p = [Diagnostics.Process]::Start($i)
+    try {
+        $out = $p.StandardOutput.ReadToEndAsync(); $err = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit(120000)) { $p.Kill(); throw 'git took too long to answer. Try again later.' }
+        if ($p.ExitCode -ne 0) { throw "git said: $(($err.Result.Trim() -split '\s*\n\s*') -join ' ')" }
+        return $out.Result
+    } finally { $p.Dispose() }
+}
+
+# Moves a git clone forward to the release's tag. Fast-forward only: git refuses, and changes nothing, when that would
+# overwrite edits or drop commits made in this copy.
+function Install-AppUpdateGit($u, $dest) {
+    $tag = "refs/tags/$($u.tag)"
+    $null = Invoke-Git $dest "fetch --quiet --no-tags origin ${tag}:$tag"
+    foreach ($rel in (Invoke-Git $dest "diff --name-only HEAD $tag") -split '\r?\n' | Where-Object { $_ }) {
+        $now = Join-Path $dest $rel
+        if ([IO.File]::Exists($now)) { Assert-NotInUse $now $rel }
+    }
+    $null = Invoke-Git $dest "merge --quiet --ff-only $tag"
+}
+
 # Downloads the release and copies its files over this folder. The release holds only program files, so the
-# player's addons.json, state.json, backups and own art are never touched. A git clone (the developer's copy) is skipped.
+# player's addons.json, state.json, backups and own art are never touched. A git clone (the developer's copy) is moved
+# to the release with git instead, so its history stays right.
 function Install-AppUpdate($u, $dest = $Root) {
-    if (Test-Path -LiteralPath (Join-Path $dest '.git')) { throw 'This copy is a git clone - update it with git pull.' }
+    if (Test-Path -LiteralPath (Join-Path $dest '.git')) { Install-AppUpdateGit $u $dest; return }
     $w = New-WorkFolder
     try {
         $zip = Join-Path $w 'app.zip'
@@ -116,10 +153,7 @@ function Install-AppUpdate($u, $dest = $Root) {
         foreach ($f in $files) {
             $rel = $f.FullName.Substring($top.FullName.Length + 1); $now = Join-Path $dest $rel
             if (-not [IO.File]::Exists($now)) { continue }
-            if (-not (Get-Item -LiteralPath $now -Force).IsReadOnly) {
-                try { [IO.File]::Open($now, 'Open', 'Write', 'ReadWrite').Dispose() }
-                catch { throw "$rel is in use by another program, so nothing was changed. Close it and try again." }
-            }
+            Assert-NotInUse $now $rel
             $copy = Join-Path $old $rel
             [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($copy))
             [IO.File]::Copy($now, $copy)
