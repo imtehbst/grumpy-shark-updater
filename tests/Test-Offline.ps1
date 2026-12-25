@@ -90,6 +90,35 @@ try {
     $r = Get-AddonStatus $cfg $addon @{ A = 'v1' } $box
     Check ($r.status -eq 'error' -and $r.message -eq 'site down') 'a site error becomes an error row, not a crash'
 
+    # adding by link or Project ID: only a real answer may say "no release"; a network problem has to say so instead
+    $cfOther = [pscustomobject]@{ data = @([pscustomobject]@{ id = 1; releaseType = 1; isEarlyAccessContent = $false; gameVersionTypeIds = @(517); dateCreated = '2026-12-01'; displayName = 'r1'; fileName = 'r1.zip' }) }
+    $cfg | Add-Member -NotePropertyName curseforgeGameVersionTypeId -NotePropertyValue 88568
+    $wasJson = ${function:Get-Json}
+    function Get-Json($url) {   # fails the way a real download does: through Wait-Task, so the error arrives wrapped
+        if (-not $script:webError) { return $cfOther }
+        $t = New-Object 'Threading.Tasks.TaskCompletionSource[string]'
+        $t.SetException((New-Object Net.WebException $script:webError))
+        Wait-Task $t.Task
+    }
+    foreach ($case in @(
+            @{ what = 'offline'; error = "The remote name could not be resolved: 'example.invalid'" },
+            @{ what = 'refused with 403 (hourly limit)'; error = 'The remote server returned an error: (403) Forbidden.' })) {
+        $script:webError = $case.error
+        $msg = Get-Failure { New-GithubEntry $cfg 'https://github.com/owner/repo' }
+        Check ($msg -eq "GitHub couldn't be checked for owner/repo. ($($case.error))") "GitHub link, $($case.what): says it couldn't be checked ($msg)"
+        $msg = Get-Failure { New-CurseforgeEntry $cfg '61284' }
+        Check ($msg -eq "CurseForge couldn't be checked for CurseForge 61284. ($($case.error))") "CurseForge ID, $($case.what): says it couldn't be checked ($msg)"
+    }
+    $script:webError = 'The remote server returned an error: (404) Not Found.'
+    $msg = Get-Failure { New-GithubEntry $cfg 'https://github.com/owner/repo' }
+    Check ($msg -eq 'owner/repo has no published releases to download.') "GitHub link, 404: no published releases ($msg)"
+    $msg = Get-Failure { New-CurseforgeEntry $cfg '61284' }
+    Check ($msg -eq 'CurseForge has no addon with Project ID 61284. Check the number.') "CurseForge ID, 404: no such addon ($msg)"
+    $script:webError = ''
+    $msg = Get-Failure { New-CurseforgeEntry $cfg '61284' }
+    Check ($msg -eq 'CurseForge 61284 has no WoW forever release on CurseForge.') "CurseForge ID with files for other versions only: no forever release ($msg)"
+    ${function:Get-Json} = $wasJson
+
     # the window's version text: Format-Version lives in Addon-Updater.ps1, which builds the window when run,
     # so only that one function is lifted out of it
     $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $src 'Addon-Updater.ps1'), [ref]$null, [ref]$null)
@@ -142,6 +171,14 @@ try {
     Check ((Get-Failure { Expand-Release @{ version = 'e'; url = (Get-Url $emptyZip); file = 'e.zip' } $work }) -eq 'download had no addon folders') 'a zip with no folders gives a clear error'
     $html = Join $box 'error-page.zip'; Set-Content -LiteralPath $html '<html>rate limited</html>'
     Check ((Get-Failure { Expand-Release @{ version = 'h'; url = (Get-Url $html); file = 'h.zip' } $work }) -ne '') 'a download that is not a zip (an error page) is refused'
+    # a window left open for over a day: a second updater's tidy-up deletes the work folder it is still using
+    (Get-Item -LiteralPath $work).LastWriteTime = (Get-Date).AddDays(-2)
+    [void](New-WorkFolder)
+    Check (-not (Test-Path -LiteralPath $work)) 'New-WorkFolder tidies up a work folder older than a day'
+    $dayZip = Join $box 'day.zip'; New-Zip $dayZip 'Good/Good.toc'
+    $script:f3 = @()
+    $msg = Get-Failure { $script:f3 = @(Expand-Release @{ version = 'd'; url = (Get-Url $dayZip); file = 'd.zip' } $work) }
+    Check ($msg -eq '' -and $f3.Count -eq 1 -and $f3[0].Name -eq 'Good') "Expand-Release: a deleted work folder is made again and the download works ($msg)"
 
     # Install-Addon into AddOns folders with spaces, a trailing slash, and one that is missing
     $zip = Join $box 'release.zip'; New-Zip $zip 'MyAddon/MyAddon.toc'
