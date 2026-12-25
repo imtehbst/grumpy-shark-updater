@@ -290,6 +290,7 @@ function Expand-Release($latest, $work) {
     $ver = ([string]$latest.version).Split([IO.Path]::GetInvalidFileNameChars()) -join '_'
     $out = Join-Path $work "$ver~$([IO.Path]::GetFileNameWithoutExtension($name))"
     $zip = "$out.zip"
+    [void][IO.Directory]::CreateDirectory((Get-FullPath $work))   # another updater's tidy-up may have deleted it if this window was open for over a day
     # Install moves the unpacked folders out, so any folder missing here means "download again". Handing out the rest
     # would pass the missing ones off as no longer part of the addon.
     Repair-Leftovers $out
@@ -844,7 +845,10 @@ function New-GithubEntry($config, $link) {
     $repo = "$($Matches[1])/$($Matches[2] -replace '\.git$', '')"
     $entry = [pscustomobject]@{ name = ($repo -split '/')[1]; source = 'github'; repo = $repo; folder = ($repo -split '/')[1]; hold = $false }
     try { $latest = Get-GithubLatest $config $entry }
-    catch [Net.WebException] { throw "$repo has no published releases to download." }
+    catch [Net.WebException] {
+        if ($_.Exception.Message -like '*(404)*') { throw "$repo has no published releases to download." }
+        throw "GitHub couldn't be checked for $repo. ($($_.Exception.GetBaseException().Message))"
+    }
     if ($latest.file -match $config.flavor) { $entry | Add-Member -NotePropertyName assetPattern -NotePropertyValue "-$($config.flavor)\.zip$" }
     return $entry
 }
@@ -886,7 +890,11 @@ function New-CurseforgeEntry($config, $text) {
     if ($folder.name) { $name = $folder.name }
     $entry = [pscustomobject]@{ name = $name; source = 'curseforge'; projectId = [int]$id; folder = [string]$folder.folder; hold = $false }
     try { Get-CurseforgeLatest $config $entry | Out-Null }
-    catch { throw "$name has no WoW $($config.flavor) release on CurseForge." }
+    catch {
+        if ($_.Exception.Message -like 'no release file for*') { throw "$name has no WoW $($config.flavor) release on CurseForge." }
+        if ($_.Exception.Message -like '*(404)*') { throw "CurseForge has no addon with Project ID $id. Check the number." }
+        throw "CurseForge couldn't be checked for $name. ($($_.Exception.GetBaseException().Message))"
+    }
     return $entry
 }
 
