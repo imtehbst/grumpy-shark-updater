@@ -20,6 +20,11 @@ try {
     # 2. CurseForge still finds a normal (non early-access) Forever file
     $d = Get-CurseforgeLatest $cfg ([pscustomobject]@{ projectId = 61284 })
     Assert ($d.version) "CurseForge still finds Details ($($d.version))"
+    $dw = New-WorkFolder
+    Assert (@(Expand-Release $d $dw).Count) 'CurseForge download still works'
+    Remove-Item $dw -Recurse -Force
+    $h = Get-GithubLatest $cfg ([pscustomobject]@{ repo = 'VgerMods/Pawn'; assetPattern = '-Forever\.zip$' })
+    Assert ($h.version -and $h.url) "GitHub still finds Pawn ($($h.version))"
 
     # 3. Find my addons: fake folders for a WoWInterface-only addon, a known addon and an unknown one
     foreach ($f in 'GTFO', 'Pawn', 'NoSuchAddonXYZ') {
