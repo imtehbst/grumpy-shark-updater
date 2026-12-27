@@ -153,12 +153,23 @@ try {
     Check ((Test-Path -LiteralPath $ConfigPath) -and $c.addons.Count -eq 0 -and $c.flavor -eq 'forever') 'Read-Config: first run makes a blank addons.json'
     Save-Config $c; Save-Config $c
     Check (Test-Path -LiteralPath "$ConfigPath.bak") 'Save-Config keeps addons.json.bak'
+    # Windows PowerShell 5.1 reads a file without a byte order mark as ANSI, so letters like e-acute came back garbled: the
+    # AddOns folder was "not found" on every start. Read here the way 5.1 does, so this catches it in PowerShell 7 too.
+    $odd = "D:\Jeux $([char]0xE9)t$([char]0xE9)\AddOns"
+    $c.addonsPath = $odd; Save-Config $c; Save-State @{ $odd = 'v1' }
+    foreach ($p in $ConfigPath, $StatePath) {
+        $r = New-Object IO.StreamReader $p, ([Text.Encoding]::GetEncoding(28591)), $true
+        try { $j = $r.ReadToEnd() | ConvertFrom-Json } finally { $r.Dispose() }
+        Check ($(if ($p -eq $ConfigPath) { $j.addonsPath } else { $j.PSObject.Properties.Name }) -ceq $odd) "$(Split-Path $p -Leaf): accented letters survive being saved and read by 5.1"
+    }
+    Check ((Read-Config).addonsPath -ceq $odd -and (Read-State)[$odd] -eq 'v1') 'Read-Config and Read-State get accented letters back'
     # A save cut short (disk full) leaves addons.json damaged. The next save must not copy that over the good .bak.
     foreach ($t in '', '{ "addons": [ {') {
         $c.addonsPath = 'good'; Save-Config $c; Save-Config $c
         [IO.File]::WriteAllText($ConfigPath, $t); $c.addonsPath = 'newer'; Save-Config $c
         Check ((Get-Content -LiteralPath "$ConfigPath.bak" -Raw) -match 'good' -and (Read-Config).addonsPath -eq 'newer') "a damaged addons.json ('$t') never replaces the good addons.json.bak"
     }
+    Remove-Item -LiteralPath $StatePath
 
     $toc = Join $box 'WoW' '_forever_' 'Interface' 'AddOns' 'Spaced Addon'
     New-Toc $toc "## Title: |cff308530Spaced|r Addon`n## Version: 1.2.3"

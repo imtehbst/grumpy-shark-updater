@@ -190,7 +190,8 @@ function Find-AddonsPath($flavorDir = '_forever_') {
 function Write-FileRetry($path, $text) {
     # Antivirus/indexer can hold a just-written file for a moment; retry briefly.
     for ($i = 1; $i -le 10; $i++) {
-        try { [IO.File]::WriteAllText($path, $text); return }
+        # With a byte order mark: without one, Windows PowerShell 5.1 reads the file back as ANSI and garbles letters like e-acute in a folder or addon name.
+        try { [IO.File]::WriteAllText($path, $text, [Text.Encoding]::UTF8); return }
         catch [IO.IOException] { if ($i -eq 10) { throw }; Start-Sleep -Milliseconds 300 }
     }
 }
