@@ -117,6 +117,16 @@ try {
     $script:webError = ''
     $msg = Get-Failure { New-CurseforgeEntry $cfg '61284' }
     Check ($msg -eq 'CurseForge 61284 has no WoW forever release on CurseForge.') "CurseForge ID with files for other versions only: no forever release ($msg)"
+
+    # Find my addons: "No WoW Forever version" only when the site really answered that
+    $fa = Join $box 'find' 'AddOns'; New-Toc (Join $fa 'CurseOne') "## Title: Curse One`n## X-Curse-Project-ID: 987654"
+    $cfg.addonsPath = $fa
+    foreach ($case in @(@{ error = "The remote name could not be resolved: 'example.invalid'"; names = 'Curse One,WoWInterface addons' }, @{ error = ''; names = '' })) {
+        $script:webError = $case.error
+        $f = @(Find-NewAddons $cfg); $one = $f | Where-Object { $_.name -eq 'Curse One' }
+        Check ($one -and -not $one.available -and (@($f | Where-Object { $_.unchecked } | ForEach-Object { $_.name }) -join ',') -eq $case.names) "Find my addons, site error '$($case.error)': couldn't be checked = '$($case.names)'"
+    }
+    $script:webError = ''; $cfg.addonsPath = Join $box 'none'
     ${function:Get-Json} = $wasJson
 
     # the window's version text: Format-Version lives in Addon-Updater.ps1, which builds the window when run,
@@ -143,6 +153,12 @@ try {
     Check ((Test-Path -LiteralPath $ConfigPath) -and $c.addons.Count -eq 0 -and $c.flavor -eq 'forever') 'Read-Config: first run makes a blank addons.json'
     Save-Config $c; Save-Config $c
     Check (Test-Path -LiteralPath "$ConfigPath.bak") 'Save-Config keeps addons.json.bak'
+    # A save cut short (disk full) leaves addons.json damaged. The next save must not copy that over the good .bak.
+    foreach ($t in '', '{ "addons": [ {') {
+        $c.addonsPath = 'good'; Save-Config $c; Save-Config $c
+        [IO.File]::WriteAllText($ConfigPath, $t); $c.addonsPath = 'newer'; Save-Config $c
+        Check ((Get-Content -LiteralPath "$ConfigPath.bak" -Raw) -match 'good' -and (Read-Config).addonsPath -eq 'newer') "a damaged addons.json ('$t') never replaces the good addons.json.bak"
+    }
 
     $toc = Join $box 'WoW' '_forever_' 'Interface' 'AddOns' 'Spaced Addon'
     New-Toc $toc "## Title: |cff308530Spaced|r Addon`n## Version: 1.2.3"
@@ -321,6 +337,14 @@ try {
     Check ((Get-AddonStatus $cf $link @{ Two = '1' } $work).status -eq 'missing') 'added by link, installed before, now gone: missing'
     New-Toc (Join $ap 'TwoB') '## Version: nover'
     Check ((Get-AddonStatus $cf $link @{ Two = '2' } $work).status -eq 'current') "added by link under a repo name that isn't its folder name: not called missing"
+    # an addon whose .toc has no Version line, just added by link: nothing to compare, but it isn't there, so it needs installing
+    $nv = Join $box 'noversion.zip'; New-Zip $nv 'NoVer/NoVer.lua'
+    $was = $l; $l = @{ version = '1'; url = (Get-Url $nv); file = 'noversion.zip' }
+    $link = [pscustomobject]@{ name = 'NoVer'; source = 'github'; folder = 'NoVer'; hold = $false }
+    Check ((Get-AddonStatus $cf $link @{} $work).status -eq 'update') 'added by link, no version in its .toc, never installed: offered, not "up to date"'
+    New-Toc (Join $ap 'NoVer') '## Title: x'
+    Check ((Get-AddonStatus $cf $link @{} $work).status -eq 'current') 'the same addon already installed: up to date'
+    Remove-Folder (Join $ap 'NoVer'); $l = $was
     # ---------- moving folders: all or nothing ----------
     $mv = Join $box 'move [x]'; New-Item -ItemType Directory (Join $mv 'far') | Out-Null
     function New-Tree($dir) {
@@ -583,6 +607,8 @@ if ($what -eq 'check')  { Get-AddonStatus $cf $a (Read-State) $work | Out-Null }
     $out = & $exe -NoProfile -ExecutionPolicy Bypass -File (Join $app 'Update-Addons.ps1') -DryRun 6>&1 | Out-String
     $after = @(Get-FolderTree $ap; Get-FolderTree $BackupRoot; [IO.File]::ReadAllText($ConfigPath); [IO.File]::ReadAllText($StatePath)) -join '|'
     Check ($out -like '*was cut off*no web in tests*Dry run finished*' -and $before -ceq $after) 'a dry run repairs nothing, tidies no backups, and says there is cut-off work'
+    $out = & $exe -NoProfile -ExecutionPolicy Bypass -File (Join $app 'Update-Addons.ps1') 6>&1 | Out-String
+    Check ($out -like "*no web in tests*1 addon(s) couldn't be checked or updated*" -and $out -notlike '*Everything is up to date*') 'the text version never says "Everything is up to date" when a check failed'
 
     # The AddOns folder a note is about is gone (WoW moved): the folder in use now carries on, and the old copies stay.
     New-Cut

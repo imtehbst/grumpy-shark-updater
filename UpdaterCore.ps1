@@ -197,7 +197,9 @@ function Write-FileRetry($path, $text) {
 
 function Save-Config($config) {
     # keep the last good list so a bad save or hand edit can be undone by renaming addons.json.bak
-    if (Test-Path -LiteralPath $ConfigPath) { Copy-Item -LiteralPath $ConfigPath -Destination "$ConfigPath.bak" -Force }
+    # (only a list that can be read: one left damaged by a save that was cut short, such as on a full disk, must not replace the good copy)
+    $good = try { [bool](Get-Content -LiteralPath $ConfigPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop).PSObject.Properties['addons'] } catch { $false }
+    if ($good) { Copy-Item -LiteralPath $ConfigPath -Destination "$ConfigPath.bak" -Force }
     Write-FileRetry $ConfigPath ($config | ConvertTo-Json -Depth 5)
 }
 
@@ -297,10 +299,11 @@ function Get-WowiLatest($config, $addon) {
 }
 
 # Folder name -> WoWInterface addon, for addons that list a Forever game version. One ~4 MB download per scan.
+# $null when WoWInterface couldn't be reached.
 function Get-WowiForeverMap($config) {
     $map = @{}
     $prefix = Get-WowiPrefix $config
-    try { $list = Get-Json 'https://api.mmoui.com/v4/game/WOW/filelist.json' } catch { return $map }
+    try { $list = Get-Json 'https://api.mmoui.com/v4/game/WOW/filelist.json' } catch { return $null }
     foreach ($a in $list) {
         if (-not (@($a.gameVersions) | Where-Object { "$_".StartsWith($prefix) })) { continue }
         foreach ($p in @($a.addons)) { if ($p.path -and -not $map[$p.path]) { $map[$p.path] = $a } }
@@ -392,7 +395,8 @@ function Get-AddonStatus($config, $addon, $state, $work, [switch]$LookOnly) {
         foreach ($f in $folders) {
             $new = Get-TocVersion $f.FullName
             $old = Get-TocVersion (Join-Path $config.addonsPath $f.Name)
-            if ($new -and $new -ne $old) { $same = $false; break }
+            # Not there at all counts as different too, or an addon with no version in its .toc is called up to date without ever being installed.
+            if (($new -and $new -ne $old) -or -not (Test-Path -LiteralPath (Join-Path $config.addonsPath $f.Name))) { $same = $false; break }
         }
         if ($same) { return @{ status = 'current'; latest = $latest; firstSeen = $true } }
     }
@@ -799,13 +803,15 @@ function Get-TocField($folder, $field) {
 # "|cff308530Voicepack|r" -> "Voicepack"
 function Format-TocTitle($t) { ($t -replace '\|c[0-9a-fA-F]{8}', '' -replace '\|r', '' -replace '\|T[^|]*\|t', '').Trim() }
 
+# $null when CurseForge couldn't be checked, which says nothing about the addon.
 function Test-CurseforgeHasFlavor($config, $projectId) {
-    try { Get-CurseforgeLatest $config @{ projectId = $projectId } | Out-Null; return $true } catch { return $false }
+    try { Get-CurseforgeLatest $config @{ projectId = $projectId } | Out-Null; return $true }
+    catch { if ($_.Exception.Message -like 'no release file for*' -or $_.Exception.Message -like '*(404)*') { return $false }; return $null }
 }
 
 # Scans the AddOns folder for addons that aren't tracked yet. Matches folders against known-addons.json
 # first (prefers GitHub sources), then any folder whose .toc names a CurseForge project.
-# Returns candidates: @{ name; entry (to add to addons.json); folders; available; why }
+# Returns candidates: @{ name; entry (to add to addons.json); folders; available; why; unchecked (its site couldn't be reached) }
 function Find-NewAddons($config) {
     $known = @()
     $knownPath = Join-Path $Root 'known-addons.json'
@@ -816,6 +822,7 @@ function Find-NewAddons($config) {
     $trackedWowi  = @($config.addons | ForEach-Object { $_.wowiId } | Where-Object { $_ } | ForEach-Object { [string]$_ })
     $trackedDirs  = @($config.addons | ForEach-Object { $_.folder; $_.folders } | Where-Object { $_ })
     $wowi = Get-WowiForeverMap $config
+    $noWowi = $null -eq $wowi; if ($noWowi) { $wowi = @{} }
 
     $found = [ordered]@{}
     if (-not $config.addonsPath) { return @() }   # no AddOns folder picked yet (a bare Get-ChildItem would list the current folder instead)
@@ -850,16 +857,17 @@ function Find-NewAddons($config) {
             $title = Format-TocTitle (Get-TocField (Join-Path $config.addonsPath $main) 'Title')
             $c.name = if ($title) { $title } else { $main }
             $c.entry.folder = $main
-            $c.available = Test-CurseforgeHasFlavor $config $c.entry.projectId
+            $has = Test-CurseforgeHasFlavor $config $c.entry.projectId
+            $c.available = [bool]$has; $c.unchecked = $null -eq $has
             # No Forever file on CurseForge? WoWInterface may have one.
             $w = $wowi[$main]
             if (-not $c.available -and $w -and $trackedWowi -notcontains [string]$w.id) {
-                $c.name = $w.title; $c.entry = New-WowiEntry $w; $c.available = $true; $c.why = 'WoWInterface'
+                $c.name = $w.title; $c.entry = New-WowiEntry $w; $c.available = $true; $c.unchecked = $false; $c.why = 'WoWInterface'
             }
         }
         $c.entry = [pscustomobject]@{} | Add-Member -PassThru -NotePropertyMembers (@{ name = $c.name; hold = $false } + (ConvertTo-Hash $c.entry))
     }
-    return @($found.Values)
+    return @($found.Values) + @(if ($noWowi) { @{ name = 'WoWInterface addons'; available = $false; unchecked = $true } })
 }
 
 function New-WowiEntry($w) {

@@ -79,7 +79,7 @@ $wowOpen = Test-WowRunning
 $state   = Read-State
 $work    = New-WorkFolder
 $backup  = New-BackupPath
-$updated = 0
+$updated = 0; $failed = 0
 if ($DryRun) {
     Write-Line "DRY RUN - nothing will be changed`n" Cyan
     if (Test-Unfinished $config) { Write-Line "An earlier update or undo was cut off. The next real check puts it right first, so this list may be off.`n" Yellow }
@@ -90,7 +90,7 @@ try {
         $label = $addon.name.PadRight(26)
         $s = Get-AddonStatus $config $addon $state $work -LookOnly:$DryRun
         switch ($s.status) {
-            'error'   { Write-Line "$label could not check: $($s.message)" Red }
+            'error'   { $failed++; Write-Line "$label could not check: $($s.message)" Red }
             'missing' { Write-Line "$label not installed (folder is gone) - skipped" Yellow }
             'current' {
                 Write-Line "$label up to date ($($s.latest.version))" DarkGray
@@ -107,7 +107,7 @@ try {
                         $state[$addon.name] = $s.latest.version; Save-State $state
                         $updated++
                         Write-Line "$label updated: $from -> $($s.latest.version)" Green
-                    } catch { Write-Line "$label update failed: $($_.Exception.Message)" Red }
+                    } catch { $failed++; Write-Line "$label update failed: $($_.Exception.Message)" Red }
                 }
             }
         }
@@ -123,4 +123,5 @@ elseif ($updated) {
     Write-Line "$updated addon(s) updated.$(if (Test-Path -LiteralPath $backup) { " Old copies are in $backup (run with -Restore to undo)." })" Green
     if ($wowOpen) { Write-Line 'WoW is open - type /reload in game to load the new versions.' Yellow }
 }
-else              { Write-Line 'Everything is up to date.' Green }
+elseif (-not $failed) { Write-Line 'Everything is up to date.' Green }
+if ($failed)      { Write-Line "$failed addon(s) couldn't be checked or updated: see the red lines above." Red }
