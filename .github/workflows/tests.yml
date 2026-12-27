@@ -15,7 +15,7 @@ jobs:
         shell: powershell
         run: |
           $bad = @()
-          foreach ($t in 'Test-Parse', 'Test-Offline', 'Test-Rollback') {
+          foreach ($t in 'Test-Parse', 'Test-Offline', 'Test-Rollback', 'Test-Fallback') {
             powershell -NoProfile -ExecutionPolicy Bypass -File "tests\$t.ps1"
             if ($LASTEXITCODE -ne 0) { $bad += $t }
           }

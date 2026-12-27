@@ -80,8 +80,11 @@ function Read-Config {
     if (-not (Test-Path -LiteralPath $ConfigPath)) {
         Write-FileRetry $ConfigPath (@{ addonsPath = ''; flavor = 'forever'; curseforgeGameVersionTypeId = 88568; addons = @() } | ConvertTo-Json)
     }
-    try { $c = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json }
-    catch {
+    # -Encoding UTF8 here and in Read-State: files saved by 1.0.11 and older are UTF-8 with no byte order mark, which 5.1 would read as ANSI.
+    try {
+        $c = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if (-not $c -or -not $c.PSObject.Properties['addons']) { throw 'there is no addon list in it' }   # empty, or null, {} or []
+    } catch {
         $bak = if (Test-Path -LiteralPath "$ConfigPath.bak") { " A copy from before the last save is in addons.json.bak: rename it to addons.json to get your list back." } else { '' }
         throw "addons.json is damaged and can't be read ($($_.Exception.Message.Split([char]10)[0].Trim())).$bak"
     }
@@ -199,7 +202,11 @@ function Write-FileRetry($path, $text) {
 function Save-Config($config) {
     # keep the last good list so a bad save or hand edit can be undone by renaming addons.json.bak
     # (only a list that can be read: one left damaged by a save that was cut short, such as on a full disk, must not replace the good copy)
-    $good = try { [bool](Get-Content -LiteralPath $ConfigPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop).PSObject.Properties['addons'] } catch { $false }
+    # Nor may an empty list replace it: with addons.json deleted, the app starts a blank one and saves it again right away.
+    $good = try {
+        $was = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        $was.PSObject.Properties['addons'] -and (@($was.addons | Where-Object { $_ }).Count -or -not (Test-Path -LiteralPath "$ConfigPath.bak"))
+    } catch { $false }
     if ($good) { Copy-Item -LiteralPath $ConfigPath -Destination "$ConfigPath.bak" -Force }
     Write-FileRetry $ConfigPath ($config | ConvertTo-Json -Depth 5)
 }
@@ -209,7 +216,7 @@ function Read-State {
     if (Test-Path -LiteralPath $StatePath) {
         # A damaged file (power cut mid-save) used to stop the window from opening at all, with no message. It only
         # remembers versions, so start blank: the next check reads them from the addons' .toc files again.
-        try { (Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $s[$_.Name] = $_.Value } }
+        try { (Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $s[$_.Name] = $_.Value } }
         catch { $s = @{} }
     }
     return $s

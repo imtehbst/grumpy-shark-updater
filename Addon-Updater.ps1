@@ -394,7 +394,11 @@ function Show-FindDialog {
     $note = New-Object Windows.Forms.Label
     $note.Location = New-Object Drawing.Point(16, 262); $note.Size = New-Object Drawing.Size(512, 60)
     $note.ForeColor = $muted
-    $note.Text = if ($skip.Count) { "Couldn't check right now, try again later: $($skip.name -join ', ')" } elseif ($bad.Count) { 'No WoW Forever version on CurseForge: ' + ($bad.name -join ', ') } else { "Not listed? Paste its GitHub or CurseForge link below." }
+    $why = @(
+        if ($skip.Count) { "Couldn't check right now, try again later: $($skip.name -join ', ')" }
+        if ($bad.Count)  { 'No WoW Forever version on CurseForge: ' + ($bad.name -join ', ') }
+    )
+    $note.Text = if ($why) { $why -join "`n" } else { "Not listed? Paste its GitHub or CurseForge link below." }
     $dlg.Controls.Add($note)
 
     $linkLbl = New-Object Windows.Forms.Label
