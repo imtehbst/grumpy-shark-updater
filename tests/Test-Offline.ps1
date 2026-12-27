@@ -117,6 +117,16 @@ try {
     $script:webError = ''
     $msg = Get-Failure { New-CurseforgeEntry $cfg '61284' }
     Check ($msg -eq 'CurseForge 61284 has no WoW forever release on CurseForge.') "CurseForge ID with files for other versions only: no forever release ($msg)"
+
+    # Find my addons: "No WoW Forever version" only when the site really answered that
+    $fa = Join $box 'find' 'AddOns'; New-Toc (Join $fa 'CurseOne') "## Title: Curse One`n## X-Curse-Project-ID: 987654"
+    $cfg.addonsPath = $fa
+    foreach ($case in @(@{ error = "The remote name could not be resolved: 'example.invalid'"; names = 'Curse One,WoWInterface addons' }, @{ error = ''; names = '' })) {
+        $script:webError = $case.error
+        $f = @(Find-NewAddons $cfg); $one = $f | Where-Object { $_.name -eq 'Curse One' }
+        Check ($one -and -not $one.available -and (@($f | Where-Object { $_.unchecked } | ForEach-Object { $_.name }) -join ',') -eq $case.names) "Find my addons, site error '$($case.error)': couldn't be checked = '$($case.names)'"
+    }
+    $script:webError = ''; $cfg.addonsPath = Join $box 'none'
     ${function:Get-Json} = $wasJson
 
     # the window's version text: Format-Version lives in Addon-Updater.ps1, which builds the window when run,
@@ -143,6 +153,39 @@ try {
     Check ((Test-Path -LiteralPath $ConfigPath) -and $c.addons.Count -eq 0 -and $c.flavor -eq 'forever') 'Read-Config: first run makes a blank addons.json'
     Save-Config $c; Save-Config $c
     Check (Test-Path -LiteralPath "$ConfigPath.bak") 'Save-Config keeps addons.json.bak'
+    # Windows PowerShell 5.1 reads a file without a byte order mark as ANSI, so letters like e-acute came back garbled: the
+    # AddOns folder was "not found" on every start. Read here the way 5.1 does, so this catches it in PowerShell 7 too.
+    $odd = "D:\Jeux $([char]0xE9)t$([char]0xE9)\AddOns"
+    $c.addonsPath = $odd; Save-Config $c; Save-State @{ $odd = 'v1' }
+    foreach ($p in $ConfigPath, $StatePath) {
+        $r = New-Object IO.StreamReader $p, ([Text.Encoding]::GetEncoding(28591)), $true
+        try { $j = $r.ReadToEnd() | ConvertFrom-Json } finally { $r.Dispose() }
+        Check ($(if ($p -eq $ConfigPath) { $j.addonsPath } else { $j.PSObject.Properties.Name }) -ceq $odd) "$(Split-Path $p -Leaf): accented letters survive being saved and read by 5.1"
+    }
+    Check ((Read-Config).addonsPath -ceq $odd -and (Read-State)[$odd] -eq 'v1') 'Read-Config and Read-State get accented letters back'
+    # A save cut short (disk full) leaves addons.json damaged. The next save must not copy that over the good .bak.
+    $one = [pscustomobject]@{ name = 'One'; source = 'github'; folder = 'One'; hold = $false }
+    foreach ($t in '', '{ "addons": [ {', 'null', '{}', '[]') {
+        $c.addons = @($one); $c.addonsPath = 'good'; Save-Config $c; Save-Config $c
+        [IO.File]::WriteAllText($ConfigPath, $t); $c.addonsPath = 'newer'; Save-Config $c
+        Check ((Get-Content -LiteralPath "$ConfigPath.bak" -Raw) -match 'good' -and (Read-Config).addonsPath -eq 'newer') "a damaged addons.json ('$t') never replaces the good addons.json.bak"
+        [IO.File]::WriteAllText($ConfigPath, $t); $msg = Get-Failure { Read-Config }
+        Check ($msg -like "addons.json is damaged*rename it to addons.json*") "addons.json with no list in it ('$t') says so and points to the .bak ($msg)"
+    }
+    # addons.json deleted: the app makes a blank one, finds the AddOns folder and saves. The old list must still be in the .bak.
+    Remove-Item -LiteralPath $ConfigPath
+    $c = Read-Config; $c.addonsPath = 'found'; Save-Config $c; Save-Config $c
+    Check (@((Get-Content -LiteralPath "$ConfigPath.bak" -Raw | ConvertFrom-Json).addons)[0].name -eq 'One') 'a blank list never replaces a .bak with addons in it'
+    # one addon on the list stays a list, and with no .bak yet a save makes one again
+    Remove-Item -LiteralPath "$ConfigPath.bak"
+    $c.addons = @($one); Save-Config $c
+    Check ((Test-Path -LiteralPath "$ConfigPath.bak") -and [IO.File]::ReadAllText($ConfigPath) -match '"addons":\s*\[' -and @((Read-Config).addons).Count -eq 1) 'a list of one is saved and read back as a list; a missing .bak is made again'
+    # Files saved by 1.0.11 and older have no byte order mark: they must read right as they are (this one can only fail on 5.1).
+    $c.addonsPath = $odd
+    [IO.File]::WriteAllText($ConfigPath, ($c | ConvertTo-Json -Depth 5)); [IO.File]::WriteAllText($StatePath, (@{ $odd = 'v1' } | ConvertTo-Json))
+    Check ((Read-Config).addonsPath -ceq $odd -and (Read-State)[$odd] -eq 'v1') 'files saved without a byte order mark by an older version read right too'
+    Remove-Item -LiteralPath $ConfigPath, "$ConfigPath.bak"; $c = Read-Config
+    Remove-Item -LiteralPath $StatePath
 
     $toc = Join $box 'WoW' '_forever_' 'Interface' 'AddOns' 'Spaced Addon'
     New-Toc $toc "## Title: |cff308530Spaced|r Addon`n## Version: 1.2.3"
@@ -321,6 +364,20 @@ try {
     Check ((Get-AddonStatus $cf $link @{ Two = '1' } $work).status -eq 'missing') 'added by link, installed before, now gone: missing'
     New-Toc (Join $ap 'TwoB') '## Version: nover'
     Check ((Get-AddonStatus $cf $link @{ Two = '2' } $work).status -eq 'current') "added by link under a repo name that isn't its folder name: not called missing"
+    # an addon whose .toc has no Version line, just added by link: nothing to compare, but it isn't there, so it needs installing
+    $nv = Join $box 'noversion.zip'; New-Zip $nv 'NoVer/NoVer.lua'
+    $was = $l; $l = @{ version = '1'; url = (Get-Url $nv); file = 'noversion.zip' }
+    $link = [pscustomobject]@{ name = 'NoVer'; source = 'github'; folder = 'NoVer'; hold = $false }
+    Check ((Get-AddonStatus $cf $link @{} $work).status -eq 'update') 'added by link, no version in its .toc, never installed: offered, not "up to date"'
+    # really installed, then checked again: with the version remembered, with it forgotten, and when a newer one is out
+    $cf.addons = @($cf.addons) + $link
+    Install-Addon $cf $link $l $work (Join $BackupRoot 'nover') | Out-Null
+    foreach ($s in @{ NoVer = '1' }, @{}) { Check ((Get-AddonStatus $cf $link $s $work).status -eq 'current') "no version in its .toc, just installed (remembered: '$($s.NoVer)'): not offered again" }
+    Check ((Get-AddonStatus $cf $link @{ NoVer = '0' } $work).status -eq 'update') 'no version in its .toc, a newer release is out: offered'
+    $cf.addons = @($cf.addons | Where-Object { $_.name -ne 'NoVer' }); Remove-Folder (Join $ap 'NoVer')
+    New-Toc (Join $ap 'NoVer') '## Title: x'
+    Check ((Get-AddonStatus $cf $link @{} $work).status -eq 'current') 'the same addon already installed: up to date'
+    Remove-Folder (Join $ap 'NoVer'); $l = $was
     # ---------- moving folders: all or nothing ----------
     $mv = Join $box 'move [x]'; New-Item -ItemType Directory (Join $mv 'far') | Out-Null
     function New-Tree($dir) {
@@ -583,6 +640,8 @@ if ($what -eq 'check')  { Get-AddonStatus $cf $a (Read-State) $work | Out-Null }
     $out = & $exe -NoProfile -ExecutionPolicy Bypass -File (Join $app 'Update-Addons.ps1') -DryRun 6>&1 | Out-String
     $after = @(Get-FolderTree $ap; Get-FolderTree $BackupRoot; [IO.File]::ReadAllText($ConfigPath); [IO.File]::ReadAllText($StatePath)) -join '|'
     Check ($out -like '*was cut off*no web in tests*Dry run finished*' -and $before -ceq $after) 'a dry run repairs nothing, tidies no backups, and says there is cut-off work'
+    $out = & $exe -NoProfile -ExecutionPolicy Bypass -File (Join $app 'Update-Addons.ps1') 6>&1 | Out-String
+    Check ($out -like "*no web in tests*1 addon(s) couldn't be checked or updated*" -and $out -notlike '*Everything is up to date*') 'the text version never says "Everything is up to date" when a check failed'
 
     # The AddOns folder a note is about is gone (WoW moved): the folder in use now carries on, and the old copies stay.
     New-Cut

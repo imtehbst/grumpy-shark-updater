@@ -369,7 +369,8 @@ function Show-FindDialog {
     Set-Busy $true 'Rummaging through your AddOns folder...'
     try { $found = @(Invoke-Background { param($c) Find-NewAddons $c } @(,$config)) } finally { Set-Busy $false '' ; Update-Summary }
     $ok  = @($found | Where-Object { $_.available })
-    $bad = @($found | Where-Object { -not $_.available })
+    $bad = @($found | Where-Object { -not $_.available -and -not $_.unchecked })
+    $skip = @($found | Where-Object { $_.unchecked })   # a site didn't answer: say that, not that there is no Forever version
 
     $dlg = New-Object Windows.Forms.Form
     $dlg.Text = 'Find my addons'
@@ -393,7 +394,11 @@ function Show-FindDialog {
     $note = New-Object Windows.Forms.Label
     $note.Location = New-Object Drawing.Point(16, 262); $note.Size = New-Object Drawing.Size(512, 60)
     $note.ForeColor = $muted
-    $note.Text = if ($bad.Count) { 'No WoW Forever version on CurseForge: ' + ($bad.name -join ', ') } else { "Not listed? Paste its GitHub or CurseForge link below." }
+    $why = @(
+        if ($skip.Count) { "Couldn't check right now, try again later: $($skip.name -join ', ')" }
+        if ($bad.Count)  { 'No WoW Forever version on CurseForge: ' + ($bad.name -join ', ') }
+    )
+    $note.Text = if ($why) { $why -join "`n" } else { "Not listed? Paste its GitHub or CurseForge link below." }
     $dlg.Controls.Add($note)
 
     $linkLbl = New-Object Windows.Forms.Label
