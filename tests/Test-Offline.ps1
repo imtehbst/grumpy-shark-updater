@@ -675,6 +675,15 @@ if ($what -eq 'check')  { Get-AddonStatus $cf $a (Read-State) $work | Out-Null }
     [IO.File]::Delete((Join $bk 'addons-folder.txt'))
     Check ((Restore-LastBackup $cf) -contains 'TwoA' -and (Ver $first 'TwoA') -eq 'old') 'a backup from an older version, with no folder noted, can still be undone'
 
+    # Cut off by a power cut: a note of only zeros doesn't block Undo, and a backup with nothing but the note is tidied away.
+    $a.hold = $false
+    Install-Addon $cf $a $l (New-WorkFolder) $bk | Out-Null
+    [IO.File]::WriteAllText((Join $bk 'addons-folder.txt'), "$([char]0)$([char]0)")
+    $bare = Join $BackupRoot '2026-05-05_000000'; New-Item -ItemType Directory $bare | Out-Null; Save-BackupFolder $bare $cf
+    Remove-OldBackups
+    Check (-not (Test-Path -LiteralPath $bare) -and (Test-Path -LiteralPath $bk)) 'tidying deletes a backup that holds only its folder note, and keeps the real one'
+    Check ((Restore-LastBackup $cf) -contains 'TwoA' -and (Ver $first 'TwoA') -eq 'old') 'a folder note the power cut left unreadable does not block Undo'
+
     # Split by version 1.0.9: the file that was open is still in AddOns, the rest is in the backup. Undo must join them.
     Start-Fresh 'split'
     New-Item -ItemType Directory (Join $bk 'TwoA' 'Libs') -Force | Out-Null

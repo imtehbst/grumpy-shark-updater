@@ -518,8 +518,8 @@ function Repair-Leftovers($dir) {
 function Get-AddonDirs($dir) { Get-ChildItem -LiteralPath $dir -Directory | Where-Object { $_.Name -notlike $script:SidePattern } }
 
 # True when there is any file in $dir. A folder that can't be read counts as having files, so it is never taken for empty.
-function Test-HasFiles($dir) {
-    try { $e = [IO.Directory]::EnumerateFiles((Get-FullPath $dir), '*', 'AllDirectories').GetEnumerator(); try { return $e.MoveNext() } finally { $e.Dispose() } }   # closed at once: an open listing blocks renaming the folder
+function Test-HasFiles($dir, $except = '') {
+    try { $e = [IO.Directory]::EnumerateFiles((Get-FullPath $dir), '*', 'AllDirectories').GetEnumerator(); try { while ($e.MoveNext()) { if ($e.Current -ne $except) { return $true } }; return $false } finally { $e.Dispose() } }   # closed at once: an open listing blocks renaming the folder
     catch { return $true }
 }
 
@@ -564,7 +564,7 @@ function Save-BackupFolder($backup, $config) {
 function Get-OtherFolder($backup, $config) {
     $f = Join-Path $backup $script:FromFile
     if (-not (Test-Path -LiteralPath $f)) { return }
-    $from = [IO.File]::ReadAllText((Get-FullPath $f)).Trim()
+    $from = [IO.File]::ReadAllText((Get-FullPath $f)).Replace([string][char]0, '').Trim()   # a power cut can leave a file of only zeros: same as not saying
     if ($from -and $from -ne (Get-FullPath $config.addonsPath)) { $from }
 }
 
@@ -762,7 +762,7 @@ function Remove-OldBackups {
         if ($good -ge $KeepBackups) { Remove-Folder $b.FullName }
         elseif (-not (Get-AddonDirs $b.FullName | Where-Object { -not (Test-HasFiles $_.FullName) })) { $good++ }
     }
-    Get-ChildItem -LiteralPath $BackupRoot -Directory -ErrorAction SilentlyContinue | Where-Object { -not (Test-HasFiles $_.FullName) } | ForEach-Object { Remove-Folder $_.FullName }
+    Get-ChildItem -LiteralPath $BackupRoot -Directory -ErrorAction SilentlyContinue | Where-Object { -not (Test-HasFiles $_.FullName (Join-Path (Get-FullPath $_.FullName) $script:FromFile)) } | ForEach-Object { Remove-Folder $_.FullName }
 }
 
 # Copies what $to doesn't have from $from; never replaces a file. Each file gets its name only once it is whole.
