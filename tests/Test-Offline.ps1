@@ -545,7 +545,7 @@ if ($what -eq 'check')  { Get-AddonStatus $cf $a (Read-State) $work | Out-Null }
     function Whole($dir) {
         $v = @('TwoA', 'TwoB', 'TwoOld', 'TwoNew' | ForEach-Object { if (Test-Path -LiteralPath (Join $dir $_)) { Ver $dir $_ } else { '-' } }) -join ','
         if ((Test-Path -LiteralPath (Join $dir 'TwoA')) -and -not (Test-Path -LiteralPath (Join $dir 'TwoA' 'Libs' 'x.lua'))) { $v += ' TwoA is half' }
-        "$v$(@(Get-ChildItem -LiteralPath $dir -Force | Where-Object { $_.Name -notin 'TwoA', 'TwoB', 'TwoOld', 'TwoNew' } | ForEach-Object { " +$($_.Name)" }))"
+        "$v$(@(Get-ChildItem -LiteralPath $dir -Force | Where-Object { $_.Name -notin 'TwoA', 'TwoB', 'TwoOld', 'TwoNew', 'addons-folder.txt' } | ForEach-Object { " +$($_.Name)" }))"
     }
     function Start-Fresh($what) {
         Get-ChildItem -LiteralPath $BackupRoot -Force | Remove-Item -Recurse -Force
@@ -655,6 +655,34 @@ if ($what -eq 'check')  { Get-AddonStatus $cf $a (Read-State) $work | Out-Null }
     [IO.Directory]::Move("$wasAt-gone", $wasAt); $r = Repair-Unfinished $cf @{}
     Check ((Whole $wasAt) -eq $oldSet -and -not $r.away -and -not (Test-Path -LiteralPath $bk)) 'and when that AddOns folder is back, its old version is put back'
     ${function:Move-Folder} = $script:realMove
+
+    # Undo after Change folder: the backup came from the other AddOns folder, so it is refused and nothing changes in either.
+    Start-Fresh 'two folders'
+    $a.hold = $false
+    Install-Addon $cf $a $l (New-WorkFolder) $bk | Out-Null
+    $first = $ap; $other = Join $box 'Other WoW été' 'AddOns'; New-Toc (Join $other 'TwoA') '## Version: mine'; New-Toc (Join $other 'TwoB') '## Version: mine'
+    $was = Whole $first; $cf.addonsPath = $other
+    $msg = Get-Failure { Restore-LastBackup $cf }
+    Check ($msg -like "*another AddOns folder ($first)*nothing was changed*Change folder*$bk*" -and (Whole $first) -eq $was -and (Ver $other 'TwoA') -eq 'mine' -and (Ver $other 'TwoB') -eq 'mine' -and (Ver $bk 'TwoA') -eq 'old') 'Undo after Change folder refuses, names the other folder, and keeps the backup'
+    $bk2 = Join $BackupRoot '2026-05-04_000000'
+    Install-Addon $cf $a $l (New-WorkFolder) $bk2 | Out-Null
+    Check ((@(Restore-LastBackup $cf) -join ',') -like 'TwoA,TwoB*' -and (Ver $other 'TwoA') -eq 'mine') 'an update made in the new folder, accents and all, can be undone there'
+    $cf.addonsPath = "$first/"
+    Check ((Restore-LastBackup $cf) -contains 'TwoA' -and (Ver $first 'TwoA') -eq 'old') 'back in the first folder (typed with a slash at the end), its own update can be undone'
+    # A backup made by 1.0.11 or older doesn't say where it came from: undone as before.
+    $cf.addonsPath = $first; $a.hold = $false
+    Install-Addon $cf $a $l (New-WorkFolder) $bk | Out-Null
+    [IO.File]::Delete((Join $bk 'addons-folder.txt'))
+    Check ((Restore-LastBackup $cf) -contains 'TwoA' -and (Ver $first 'TwoA') -eq 'old') 'a backup from an older version, with no folder noted, can still be undone'
+
+    # Cut off by a power cut: a note of only zeros doesn't block Undo, and a backup with nothing but the note is tidied away.
+    $a.hold = $false
+    Install-Addon $cf $a $l (New-WorkFolder) $bk | Out-Null
+    [IO.File]::WriteAllText((Join $bk 'addons-folder.txt'), "$([char]0)$([char]0)")
+    $bare = Join $BackupRoot '2026-05-05_000000'; New-Item -ItemType Directory $bare | Out-Null; Save-BackupFolder $bare $cf
+    Remove-OldBackups
+    Check (-not (Test-Path -LiteralPath $bare) -and (Test-Path -LiteralPath $bk)) 'tidying deletes a backup that holds only its folder note, and keeps the real one'
+    Check ((Restore-LastBackup $cf) -contains 'TwoA' -and (Ver $first 'TwoA') -eq 'old') 'a folder note the power cut left unreadable does not block Undo'
 
     # Split by version 1.0.9: the file that was open is still in AddOns, the rest is in the backup. Undo must join them.
     Start-Fresh 'split'

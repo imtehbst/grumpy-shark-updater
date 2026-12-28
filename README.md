@@ -22,7 +22,7 @@ That's it. From then on, open it and click **Update now** whenever it says updat
 |---|---|
 | **Update** tick box | Untick an addon to keep it on the version you have. |
 | **Update now** | Installs every ticked addon that has a new version. |
-| **Undo last update** | Puts back the versions from before your last update. Old copies are kept in the `backups` folder (last 3 updates). |
+| **Undo last update** | Puts back the versions from before your last update. Old copies are kept in the `backups` folder (last 3 updates). After **Change folder** it won't undo an update made in the other folder: switch back first. |
 | **Find my addons** | Looks through your AddOns folder for addons it knows how to update. |
 | Link box | In the Find my addons window: add an addon it didn't find by pasting its GitHub or CurseForge link (or CurseForge Project ID). |
 | Right-click a row | **Stop tracking this addon** (its files are left alone). |

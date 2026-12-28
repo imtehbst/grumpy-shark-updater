@@ -518,8 +518,8 @@ function Repair-Leftovers($dir) {
 function Get-AddonDirs($dir) { Get-ChildItem -LiteralPath $dir -Directory | Where-Object { $_.Name -notlike $script:SidePattern } }
 
 # True when there is any file in $dir. A folder that can't be read counts as having files, so it is never taken for empty.
-function Test-HasFiles($dir) {
-    try { $e = [IO.Directory]::EnumerateFiles((Get-FullPath $dir), '*', 'AllDirectories').GetEnumerator(); try { return $e.MoveNext() } finally { $e.Dispose() } }   # closed at once: an open listing blocks renaming the folder
+function Test-HasFiles($dir, $except = '') {
+    try { $e = [IO.Directory]::EnumerateFiles((Get-FullPath $dir), '*', 'AllDirectories').GetEnumerator(); try { while ($e.MoveNext()) { if ($e.Current -ne $except) { return $true } }; return $false } finally { $e.Dispose() } }   # closed at once: an open listing blocks renaming the folder
     catch { return $true }
 }
 
@@ -550,6 +550,22 @@ function Close-Note($file, [bool]$done) {
     $path = $file.Name; $file.Dispose()
     if (-not $done) { return }
     for ($i = 1; $i -le 10; $i++) { try { [IO.File]::Delete($path); return } catch { Start-Sleep -Milliseconds 300 } }   # a note that stays is harmless
+}
+
+# Each backup remembers which AddOns folder it came from, so Undo never puts it into another one (Change folder).
+$script:FromFile = 'addons-folder.txt'
+
+function Save-BackupFolder($backup, $config) {
+    $f = Join-Path $backup $script:FromFile
+    if (-not (Test-Path -LiteralPath $f)) { [IO.File]::WriteAllText((Get-FullPath $f), (Get-FullPath $config.addonsPath), (New-Object Text.UTF8Encoding $true)) }
+}
+
+# The AddOns folder a backup came from, if it isn't the one in use now. Backups from 1.0.11 and older don't say: nothing.
+function Get-OtherFolder($backup, $config) {
+    $f = Join-Path $backup $script:FromFile
+    if (-not (Test-Path -LiteralPath $f)) { return }
+    $from = [IO.File]::ReadAllText((Get-FullPath $f)).Replace([string][char]0, '').Trim()   # a power cut can leave a file of only zeros: same as not saying
+    if ($from -and $from -ne (Get-FullPath $config.addonsPath)) { $from }
 }
 
 # A backup with nothing in it would count as one of the last few and push out a good one.
@@ -695,6 +711,7 @@ function Install-Addon($config, $addon, $latest, $work, $backup) {
     $note = $null
     try {
         New-Item -ItemType Directory $backup -Force | Out-Null
+        Save-BackupFolder $backup $config
         $note = New-Note $backup 'update' $config $addon.name @(foreach ($s in $steps) {
             @{ name = $s.name; saved = (Split-Path $s.saved -Leaf); had = $s.had; new = [bool]$s.from; old = (Get-NoteVersion $s.target); now = $(if ($s.from) { Get-NoteVersion $s.from } else { '' }) }
         })
@@ -745,7 +762,7 @@ function Remove-OldBackups {
         if ($good -ge $KeepBackups) { Remove-Folder $b.FullName }
         elseif (-not (Get-AddonDirs $b.FullName | Where-Object { -not (Test-HasFiles $_.FullName) })) { $good++ }
     }
-    Get-ChildItem -LiteralPath $BackupRoot -Directory -ErrorAction SilentlyContinue | Where-Object { -not (Test-HasFiles $_.FullName) } | ForEach-Object { Remove-Folder $_.FullName }
+    Get-ChildItem -LiteralPath $BackupRoot -Directory -ErrorAction SilentlyContinue | Where-Object { -not (Test-HasFiles $_.FullName (Join-Path (Get-FullPath $_.FullName) $script:FromFile)) } | ForEach-Object { Remove-Folder $_.FullName }
 }
 
 # Copies what $to doesn't have from $from; never replaces a file. Each file gets its name only once it is whole.
@@ -768,6 +785,8 @@ function Restore-LastBackup($config) {
     if ($left.fixed -and -not ($last -and $left.where -contains $last.FullName)) { Set-Undone $config $left.fixed; return $left.fixed }
     if (-not $last) { return @() }
     if ($left.away -contains $last.FullName) { throw "The last update or undo was cut off in an AddOns folder that isn't there now, so nothing was changed. Its old versions are safe in $($last.FullName). To undo the update before it instead, move that folder somewhere else, such as your Desktop, and try again." }
+    $from = Get-OtherFolder $last.FullName $config
+    if ($from) { throw "The last update was made in another AddOns folder ($from), so nothing was changed. To undo it, switch back to that folder with Change folder and try again. The old versions are safe in $($last.FullName)." }
     $steps = @(foreach ($dir in Get-AddonDirs $last.FullName) { @{ name = $dir.Name; saved = $dir.FullName; target = (Join-Path $config.addonsPath $dir.Name) } })
     # Half a backup (versions up to 1.0.9 could leave one) must not replace a working addon.
     $bad = @($steps | Where-Object {
