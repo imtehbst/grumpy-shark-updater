@@ -54,6 +54,9 @@ try {
     [IO.File]::Delete((Join $d.FullName 'Libs' 'lib.lua'))
     $d = Expand-Release $l $work
     Check (Test-Path -LiteralPath (Join $d.FullName 'Libs' 'lib.lua')) 'a file cleaned out of the unpacked copy: it is unpacked again, not installed with a hole in it'
+    [IO.File]::Delete("$(Split-Path $d.FullName -Parent).zip")
+    $msg = Get-Failure { $script:d2 = @(Expand-Release $l $work) }
+    Check ($msg -eq '' -and $d2.Count -eq 1 -and (Test-Path -LiteralPath (Join $d2[0].FullName 'Libs' 'lib.lua'))) "the zip cleaned out but its unpacked folder still there: downloaded again ($msg)"
 
     # A clock set back (flat battery, end of daylight time): a new backup still has to be the newest, or tidying deletes it and Undo picks another.
     Get-ChildItem -LiteralPath $BackupRoot -Force | Remove-Item -Recurse -Force
@@ -118,6 +121,16 @@ try {
     [IO.File]::WriteAllText((Join $app 'UpdaterCore.ps1'), $core + "`nfunction Find-AddonsPath { '$ap' }`nfunction Get-Latest { @{ version = 'v2'; url = '$($l.url)'; file = 'v2.zip' } }")
     (Start-Text @()).WaitForExit(60000) | Out-Null
     Check ((Ver 'Mine') -eq 'new') "another AddOns folder found at start: its old version is updated, not called up to date ($(Ver 'Mine'))"
+    # ...also when that first run couldn't check anything: the next run must not go by the old folder's versions.
+    Get-ChildItem -LiteralPath $ap, $BackupRoot -Force | Remove-Item -Recurse -Force; New-Toc (Join $ap 'Mine') '## Version: old'
+    $found = [IO.File]::ReadAllText((Join $app 'UpdaterCore.ps1'))
+    Save-Config $cf; Save-State @{ Mine = 'v2' }
+    [IO.File]::WriteAllText((Join $app 'UpdaterCore.ps1'), $found + "`nfunction Get-Latest { throw 'offline' }")
+    (Start-Text @()).WaitForExit(60000) | Out-Null
+    $moved = (Read-Config).addonsPath -eq $ap
+    [IO.File]::WriteAllText((Join $app 'UpdaterCore.ps1'), $found)
+    (Start-Text @()).WaitForExit(60000) | Out-Null
+    Check ($moved -and (Ver 'Mine') -eq 'new') "another AddOns folder found while offline: the next run updates it ($(Ver 'Mine'))"
     $ast = [Management.Automation.Language.Parser]::ParseFile((Join $src 'Addon-Updater.ps1'), [ref]$null, [ref]$null)
     . ([scriptblock]::Create($ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Set-AddonsPath' }, $true).Extent.Text))
     function Show-Folder { }

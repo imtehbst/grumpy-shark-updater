@@ -340,7 +340,7 @@ function Expand-Release($latest, $work) {
     # would pass the missing ones off as no longer part of the addon.
     Repair-Leftovers $out
     # Single files too: Windows and cleanup tools delete old files from TEMP, and unpacked ones carry the author's dates.
-    if (-not (Test-Path -LiteralPath $out) -or -not (Test-Unpacked $zip $out)) {
+    if (-not (Test-Path -LiteralPath $out) -or -not (Test-Path -LiteralPath $zip) -or -not (Test-Unpacked $zip $out)) {
         Remove-Item -LiteralPath $out -Recurse -Force -ErrorAction SilentlyContinue
         $c = New-WebClient; $null = Wait-Task $c.DownloadFileTaskAsync($latest.url, $zip) $c $zip   # its result is an empty value that would join the folder list
         Assert-SafeZip $zip
@@ -993,6 +993,7 @@ $script:StartupLink = Join-Path $StartupDir 'Grumpy Shark addon check.lnk'
 function Test-StartupCheck { Test-Path -LiteralPath $StartupLink }
 function Set-StartupCheck([bool]$on) {
     if (-not $on) { Remove-Item -LiteralPath $StartupLink -ErrorAction SilentlyContinue; return }
+    [void][IO.Directory]::CreateDirectory($StartupDir)
     $s = (New-Object -ComObject WScript.Shell).CreateShortcut($StartupLink)
     $s.TargetPath = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $s.Arguments = "-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$(Join-Path $Root 'Update-Addons.ps1')`" -Notify"

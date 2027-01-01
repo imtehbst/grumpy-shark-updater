@@ -73,7 +73,7 @@ if (-not $config.addonsPath -or -not (Test-Path -LiteralPath $config.addonsPath)
     $found = Find-AddonsPath
     if (-not $found) { Write-Line 'Could not find your WoW Forever AddOns folder. Open the window version once and click Change folder.' Red; return }
     $config | Add-Member -NotePropertyName addonsPath -NotePropertyValue $found -Force
-    if (-not $DryRun) { Save-Config $config }
+    if (-not $DryRun) { Save-Config $config; Save-State @{} }   # versions belong to the old folder
 }
 if (-not $config.addons.Count) { Write-Line 'No addons on your list yet. Open the window version and click Find my addons.' Yellow; return }
 $wowOpen = Test-WowRunning
