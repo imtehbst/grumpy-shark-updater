@@ -52,7 +52,7 @@ function Invoke-Background([scriptblock]$block, [object[]]$argList = @()) {
         $script:Worker.ApartmentState = 'MTA'   # so Test-UiThread is false in there
         $script:Worker.Open()
         $init = [PowerShell]::Create(); $init.Runspace = $script:Worker
-        [void]$init.AddScript(". '$((Join-Path $Root 'UpdaterCore.ps1') -replace "'", "''")'; `$ErrorActionPreference = 'Stop'").Invoke()
+        [void]$init.AddScript(". '$([Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent((Join-Path $Root 'UpdaterCore.ps1')))'; `$ErrorActionPreference = 'Stop'").Invoke()
         $init.Dispose()
     }
     $ps = [PowerShell]::Create(); $ps.Runspace = $script:Worker
@@ -339,7 +339,8 @@ function Expand-Release($latest, $work) {
     # Install moves the unpacked folders out, so any folder missing here means "download again". Handing out the rest
     # would pass the missing ones off as no longer part of the addon.
     Repair-Leftovers $out
-    if (-not (Test-Path -LiteralPath $out) -or (Get-ZipFolders $zip | Where-Object { -not (Test-Path -LiteralPath (Join-Path $out $_)) })) {
+    # Single files too: Windows and cleanup tools delete old files from TEMP, and unpacked ones carry the author's dates.
+    if (-not (Test-Path -LiteralPath $out) -or -not (Test-Path -LiteralPath $zip) -or -not (Test-Unpacked $zip $out)) {
         Remove-Item -LiteralPath $out -Recurse -Force -ErrorAction SilentlyContinue
         $c = New-WebClient; $null = Wait-Task $c.DownloadFileTaskAsync($latest.url, $zip) $c $zip   # its result is an empty value that would join the folder list
         Assert-SafeZip $zip
@@ -347,15 +348,23 @@ function Expand-Release($latest, $work) {
         catch { Remove-Item -LiteralPath $out -Recurse -Force -ErrorAction SilentlyContinue; throw }   # half unpacked would pass for ready next time
     }
     $folders = @(Get-AddonDirs $out)
-    if (-not $folders) { throw 'download had no addon folders' }
+    # WoW only loads a folder with a .toc in it. With none at all the release was packed wrongly (one folder too deep, or loose
+    # files): installing it would swap a working addon for something WoW can't see.
+    if (-not ($folders | Where-Object { Get-ChildItem -LiteralPath $_.FullName -Filter *.toc })) { throw 'download had no addon folders' }
     return $folders
 }
 
-# The top folders in a zip.
-function Get-ZipFolders($zip) {
+# True when every file and folder in the zip is there in $dir.
+function Test-Unpacked($zip, $dir) {
+    $dir = Get-FullPath $dir
     $z = [IO.Compression.ZipFile]::OpenRead($zip)
-    try { $z.Entries | Where-Object { $_.FullName -match '[\\/]' } | ForEach-Object { ($_.FullName -replace '^(\.[\\/])+' -split '[\\/]')[0] } | Sort-Object -Unique }
-    finally { $z.Dispose() }
+    try {
+        foreach ($e in $z.Entries) {
+            $p = [IO.Path]::Combine($dir, $e.FullName)
+            if (-not ([IO.File]::Exists($p) -or [IO.Directory]::Exists($p))) { return $false }
+        }
+        return $true
+    } finally { $z.Dispose() }
 }
 
 # Refuses a zip whose entries climb out of the folder it's unpacked into (..\ or C:\ paths).
@@ -978,10 +987,13 @@ function New-WorkFolder {
 
 # "Check when Windows starts": a shortcut in the Startup folder runs a quiet check that only speaks up when
 # something new is out (Update-Addons.ps1 -Notify). No scheduled task, so it needs no admin rights.
-$script:StartupLink = Join-Path ([Environment]::GetFolderPath('Startup')) 'Grumpy Shark addon check.lnk'
+$script:StartupDir  = [Environment]::GetFolderPath('Startup')   # empty when that folder is missing: then its usual place
+if (-not $StartupDir) { $script:StartupDir = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup" }
+$script:StartupLink = Join-Path $StartupDir 'Grumpy Shark addon check.lnk'
 function Test-StartupCheck { Test-Path -LiteralPath $StartupLink }
 function Set-StartupCheck([bool]$on) {
     if (-not $on) { Remove-Item -LiteralPath $StartupLink -ErrorAction SilentlyContinue; return }
+    [void][IO.Directory]::CreateDirectory($StartupDir)
     $s = (New-Object -ComObject WScript.Shell).CreateShortcut($StartupLink)
     $s.TargetPath = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $s.Arguments = "-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$(Join-Path $Root 'Update-Addons.ps1')`" -Notify"
@@ -991,4 +1003,13 @@ function Set-StartupCheck([bool]$on) {
     $s.Save()
 }
 
-function New-BackupPath { Join-Path $BackupRoot (Get-Date -Format 'yyyy-MM-dd_HHmmss') }
+# Backups sort by name, so a new one must come after all others: with the clock set back it would be tidied away as the oldest,
+# and Undo would pick another. Always the same calendar, whatever Windows is set to (Thai years are 543 ahead).
+function New-BackupPath {
+    $f = 'yyyy-MM-dd_HHmmss'; $any = [Globalization.CultureInfo]::InvariantCulture
+    $name = [datetime]::Now.ToString($f, $any)
+    $last = Get-ChildItem -LiteralPath $BackupRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d{4}-\d\d-\d\d_\d{6}$' } | Sort-Object Name | Select-Object -Last 1
+    $at = [datetime]::MinValue
+    if ($last -and $last.Name -ge $name -and [datetime]::TryParseExact($last.Name, $f, $any, 'None', [ref]$at)) { $name = $at.AddSeconds(1).ToString($f, $any) }
+    Join-Path $BackupRoot $name
+}

@@ -365,7 +365,7 @@ try {
     New-Toc (Join $ap 'TwoB') '## Version: nover'
     Check ((Get-AddonStatus $cf $link @{ Two = '2' } $work).status -eq 'current') "added by link under a repo name that isn't its folder name: not called missing"
     # an addon whose .toc has no Version line, just added by link: nothing to compare, but it isn't there, so it needs installing
-    $nv = Join $box 'noversion.zip'; New-Zip $nv 'NoVer/NoVer.lua'
+    $nv = Join $box 'noversion.zip'; New-Toc (Join $box 'nv' 'NoVer') '## Title: NoVer'; [IO.Compression.ZipFile]::CreateFromDirectory((Join $box 'nv'), $nv)
     $was = $l; $l = @{ version = '1'; url = (Get-Url $nv); file = 'noversion.zip' }
     $link = [pscustomobject]@{ name = 'NoVer'; source = 'github'; folder = 'NoVer'; hold = $false }
     Check ((Get-AddonStatus $cf $link @{} $work).status -eq 'update') 'added by link, no version in its .toc, never installed: offered, not "up to date"'

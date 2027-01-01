@@ -235,6 +235,7 @@ function Show-Folder {
 function Set-AddonsPath($path) {
     $config | Add-Member -NotePropertyName addonsPath -NotePropertyValue $path -Force
     Save-Config $config
+    $script:state = @{}; Save-State $state   # versions belong to the old folder
     Show-Folder | Out-Null
 }
 
@@ -495,7 +496,6 @@ $btnFolder.add_Click({
         return
     }
     Set-AddonsPath $path
-    $script:state = @{}; Save-State $state   # versions belong to the old folder
     foreach ($row in $grid.Rows) { Set-RowStatus $row }
     Invoke-Check
 })

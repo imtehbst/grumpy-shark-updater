@@ -14,6 +14,7 @@ $ErrorActionPreference = 'Stop'
 
 function Write-Line($text, $color = 'Gray') { Write-Host $text -ForegroundColor $color }
 
+if ($Notify) { Start-Sleep -Seconds $NotifyDelay }   # wait for the network; before reading the list, which the window may change meanwhile
 $config = Read-Config
 
 # Tray notice: the shark icon sits in the tray until clicked (or $NoticeSeconds pass); a click opens the window.
@@ -41,8 +42,7 @@ function Show-UpdateNotice($names) {
 }
 
 if ($Notify) {
-    # Runs hidden at sign-in: wait for the network, check quietly, never show errors (the window shows them).
-    Start-Sleep -Seconds $NotifyDelay
+    # Runs hidden at sign-in: check quietly, never show errors (the window shows them).
     try {
         if (-not $config.addonsPath -or -not (Test-Path -LiteralPath $config.addonsPath) -or -not $config.addons.Count) { return }
         $state = Read-State; $work = New-WorkFolder; $waiting = @()
@@ -68,15 +68,16 @@ if ($Restore) {
     return
 }
 
+$found = $null
 if (-not $config.addonsPath -or -not (Test-Path -LiteralPath $config.addonsPath)) {
     $found = Find-AddonsPath
     if (-not $found) { Write-Line 'Could not find your WoW Forever AddOns folder. Open the window version once and click Change folder.' Red; return }
     $config | Add-Member -NotePropertyName addonsPath -NotePropertyValue $found -Force
-    if (-not $DryRun) { Save-Config $config }
+    if (-not $DryRun) { Save-Config $config; Save-State @{} }   # versions belong to the old folder
 }
 if (-not $config.addons.Count) { Write-Line 'No addons on your list yet. Open the window version and click Find my addons.' Yellow; return }
 $wowOpen = Test-WowRunning
-$state   = Read-State
+$state   = if ($found) { @{} } else { Read-State }   # versions belong to the old folder
 $work    = New-WorkFolder
 $backup  = New-BackupPath
 $updated = 0; $failed = 0
