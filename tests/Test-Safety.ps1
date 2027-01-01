@@ -191,6 +191,61 @@ try {
     Remove-OldBackups
     Check (-not (Test-Path -LiteralPath $bare)) 'tidying deletes a backup with only notes in it'
 
+    # An update that takes a folder out, then Undo: that folder is the addon's again, so updating again takes it out again.
+    foreach ($beside in $false, $true) {
+        Start-Undo; Get-ChildItem -LiteralPath $ap, $BackupRoot -Force | Remove-Item -Recurse -Force
+        foreach ($f in 'Mine', 'MineOld') { New-Toc (Join $ap $f) '## Version: old' }
+        $a.folders = @('Mine', 'MineOld'); Save-Config $cf; $script:RereadList = $beside
+        $l = New-Latest "drop$beside" 'Mine/Mine.toc'
+        Install-Addon $cf $a $l (New-WorkFolder) (New-BackupPath) | Out-Null
+        $gone = -not (Test-Path -LiteralPath (Join $ap 'MineOld'))
+        [void](Restore-LastBackup $cf $tell)
+        $c = Read-Config; $b = $c.addons[0]
+        Check ($gone -and (Ver 'MineOld') -eq 'old' -and (@($b.folders) -join ',') -eq 'Mine,MineOld' -and $b.hold -and -not $tell.Count) "Undo gives the addon its dropped folder back ($(@($b.folders) -join ','))"
+        Install-Addon $c $b $l (New-WorkFolder) (New-BackupPath) | Out-Null
+        Check ((Ver 'Mine') -eq 'new' -and -not (Test-Path -LiteralPath (Join $ap 'MineOld'))) 'and updating again takes it out again, not leaving the old one beside the new version'
+        $script:RereadList = $false
+    }
+
+    # ---------- a drive that isn't there ----------
+    # Join-Path is an error then. The window used to stop before it opened, with no message.
+    [IO.File]::WriteAllText((Join $app 'UpdaterCore.ps1'), $core)   # the real Find-AddonsPath again
+    $q = @('Q', 'X', 'Y', 'W' | Where-Object { -not (Get-PSDrive $_ -ErrorAction SilentlyContinue) })[0]
+    & {
+        . (Join $app 'UpdaterCore.ps1')
+        . ([scriptblock]::Create($ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-InstalledText' }, $true).Extent.Text))
+        foreach ($at in "${q}:\World of Warcraft\_retail_\", "${q}:\_retail_") {
+            function Get-ItemProperty { [pscustomobject]@{ InstallPath = $at } }
+            $msg = Get-Failure { Find-AddonsPath ('_nothing_' + [guid]::NewGuid().ToString('N')) }
+            Check ($msg -eq '') "WoW's registry entry points at $at, a drive that isn't there: no error ($msg)"
+        }
+        function Get-ItemProperty { [pscustomobject]@{ InstallPath = (Join $box 'Reg WoW [1]') + '\_retail_\' } }
+        New-Item -ItemType Directory (Join $box 'Reg WoW [1]' '_reg_' 'Interface' 'AddOns') | Out-Null
+        $got = Find-AddonsPath '_reg_'
+        Check ($got -and (Test-Path -LiteralPath $got)) "the folder beside the registry's one is still found ($got)"
+        $config = [pscustomobject]@{ addonsPath = "${q}:\WoW\_forever_\Interface\AddOns" }; $state = @{}
+        $msg = Get-Failure { Get-InstalledText ([pscustomobject]@{ name = 'Mine'; folder = 'Mine' }) }
+        Check ($msg -eq '') "the saved AddOns folder is on a drive that isn't there: the list still shows ($msg)"
+    }
+
+    # ---------- adding addons ----------
+    & {
+        . (Join $app 'UpdaterCore.ps1')
+        $c = [pscustomobject]@{ addonsPath = (Join $box 'ids' 'AddOns'); flavor = 'forever'; curseforgeGameVersionTypeId = 88568; addons = @() }
+        # "Forever" in the addon's own name is not the "-forever" ending some releases use.
+        foreach ($case in @(@('ForeverFishing-v1.zip', $false), @('Pawn-2.14.7-Forever.zip', $true))) {
+            function Get-Json($url) { [pscustomobject]@{ tag_name = 'v1'; draft = $false; prerelease = $false; assets = @([pscustomobject]@{ name = $case[0]; browser_download_url = 'u' }) } }
+            $e = New-GithubEntry $c 'https://github.com/owner/repo'
+            $msg = Get-Failure { Get-GithubLatest $c $e }
+            Check ($msg -eq '' -and [bool]$e.assetPattern -eq $case[1]) "added by link, its zip is $($case[0]): the next check finds that zip ($msg)"
+        }
+        # A Project ID that isn't a number, next to a good one.
+        function Get-Json($url) { throw [Net.WebException]'offline' }
+        New-Toc (Join $c.addonsPath 'Bad') '## X-Curse-Project-ID: XXXXX'; New-Toc (Join $c.addonsPath 'Big') '## X-Curse-Project-ID: 99999999999'; New-Toc (Join $c.addonsPath 'Good') '## X-Curse-Project-ID: 77'
+        $msg = Get-Failure { $script:f = @(Find-NewAddons $c) }
+        Check ($msg -eq '' -and ($script:f.name -join ',') -eq 'Good,WoWInterface addons') "Find my addons: one addon with a made-up Project ID doesn't stop the search ($msg)"
+    }
+
     # ---------- the text version beside an open window ----------
     Start-Undo; $a.hold = $false; $a.folders = @('Mine'); Save-Config $cf
     $script:RereadList = $true

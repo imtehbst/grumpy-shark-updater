@@ -280,7 +280,7 @@ function Set-AddonsPath($path) {
 
 function Get-InstalledText($addon) {
     if ($state[$addon.name]) { return (Format-Version $state[$addon.name]) }
-    if (-not $config.addonsPath) { return '' }
+    if (-not $config.addonsPath -or -not (Test-Path -LiteralPath $config.addonsPath)) { return '' }   # on a drive that isn't there, Join-Path below is an error
     $dir = @($addon.folder) + @($addon.folders) | Where-Object { $_ } | Select-Object -First 1   # added by link: no folder until installed
     if (-not $dir) { return 'not installed' }
     $v = Get-TocVersion (Join-Path $config.addonsPath $dir)

@@ -178,13 +178,13 @@ function Find-AddonsPath($flavorDir = '_forever_') {
     $roots = @()
     foreach ($key in 'HKLM:\SOFTWARE\WOW6432Node\Blizzard Entertainment\World of Warcraft', 'HKLM:\SOFTWARE\Blizzard Entertainment\World of Warcraft') {
         $p = (Get-ItemProperty $key -ErrorAction SilentlyContinue).InstallPath
-        if ($p) { $roots += (Split-Path $p.TrimEnd('\') -Parent) }   # InstallPath points at a flavor folder like _retail_
+        if ($p) { $roots += $p.TrimEnd('\') -replace '\\[^\\]*$' }   # InstallPath points at a flavor folder like _retail_
     }
     foreach ($d in (Get-PSDrive -PSProvider FileSystem).Root) {
         $roots += "${d}World of Warcraft", "${d}Program Files (x86)\World of Warcraft", "${d}Program Files\World of Warcraft", "${d}Games\World of Warcraft"
     }
     foreach ($r in $roots | Select-Object -Unique) {
-        $a = Join-Path $r "$flavorDir\Interface\AddOns"
+        $a = "$($r.TrimEnd('\'))\$flavorDir\Interface\AddOns"   # not Join-Path: that is an error when the drive isn't there (unplugged), and the window then never opens
         if (Test-Path -LiteralPath $a) { return $a }
     }
     return $null
@@ -597,12 +597,13 @@ function Get-OtherFolder($backup, $config) {
 }
 
 # Folders an update adds have no old version, so Undo leaves them where they are. The backup remembers them, so Undo can say so.
-# One line of JSON per updated addon: its name, the folders it had, the folders the update added.
+# It also remembers folders the update took out, so that after an Undo they belong to the addon again (Set-Undone).
+# One line of JSON per updated addon with either: its name, the folders it had, the folders the update added.
 $script:AddedFile = 'added-folders.txt'
 
 function Save-AddedFolders($backup, $addon, $steps) {
     $had = @($steps | Where-Object { $_.had } | ForEach-Object { $_.name }); $added = @($steps | Where-Object { $_.from -and -not $_.had } | ForEach-Object { $_.name })
-    if (-not $had -or -not $added) { return }   # nothing to undo, or nothing added
+    if (-not $had -or -not ($added -or ($steps | Where-Object { $_.had -and -not $_.from }))) { return }   # nothing to undo, or the same folders as before
     try { [IO.File]::AppendAllText((Get-FullPath (Join-Path $backup $script:AddedFile)), (@{ addon = $addon.name; had = $had; added = $added } | ConvertTo-Json -Compress) + "`r`n", [Text.Encoding]::UTF8) }
     catch { }   # only a hint: never in the way of an update
 }
@@ -659,11 +660,23 @@ function Switch-Folders($dir, $steps) {
 }
 
 # After an undo: forget the versions, and switch the restored addons' updates off, or the next "Update now" reinstalls the version just undone.
-function Set-Undone($config, $names, $state) {
+# $backup: where the folders came from. Those the undone update had taken out are the addon's again, or the next update would leave them behind.
+function Set-Undone($config, $names, $state, $backup) {
     Remove-Item -LiteralPath $StatePath -ErrorAction SilentlyContinue   # next check re-reads versions from the TOC files
     if ($state) { $state.Clear() }
     $off = @($config.addons | Where-Object { @(@($_.folder) + @($_.folders) | Where-Object { $_ -and $names -contains $_ }).Count })
     foreach ($a in $off) { $a | Add-Member -NotePropertyName hold -NotePropertyValue $true -Force }
+    $f = if ($backup) { Join-Path $backup $script:AddedFile }
+    if ($f -and (Test-Path -LiteralPath $f)) {
+        $more = @(foreach ($line in [IO.File]::ReadAllLines((Get-FullPath $f))) {
+            try { $r = $line | ConvertFrom-Json } catch { continue }
+            foreach ($a in $off | Where-Object { $_.name -eq $r.addon }) {
+                $back = @($r.had | Where-Object { $names -contains $_ -and @($a.folders) -notcontains $_ })
+                if ($back) { $a | Add-Member -NotePropertyName folders -NotePropertyValue @(@($a.folders) + $back | Where-Object { $_ }) -Force; $a }
+            }
+        })
+        if ($more) { Save-AddonSetting $config $more 'folders' }
+    }
     Save-AddonSetting $config $off 'hold'
 }
 
@@ -725,7 +738,7 @@ function Repair-Note($note, $backup, $config, $state) {
         $steps = @($folders | Where-Object { $_.saved -or ($_.ours -and -not $_.had) })
     } else { $steps = @($folders | Where-Object { $_.saved }) }
     if ($steps) { Switch-Folders $dir $steps }
-    if ($note.kind -eq 'undo') { $steps = $folders; Set-Undone $config @($folders.name) $state }
+    if ($note.kind -eq 'undo') { $steps = $folders; Set-Undone $config @($folders.name) $state $backup }
     $steps | ForEach-Object { $_.name }
 }
 
@@ -860,7 +873,7 @@ function Restore-LastBackup($config, [Collections.ArrayList]$tell) {
     try {
         Switch-Folders $config.addonsPath $steps
         $names = @($steps | ForEach-Object { $_.name })
-        Set-Undone $config $names
+        Set-Undone $config $names $null $last.FullName
         $done = $true
     } catch { $done = -not ($steps | Where-Object { $_.placed -or $_.moved }); throw }
     finally { Close-Note $note $done }
@@ -908,6 +921,7 @@ function Find-NewAddons($config) {
     foreach ($dir in Get-AddonDirs $config.addonsPath) {
         if ($trackedDirs -contains $dir.Name) { continue }
         $cid = Get-TocField $dir.FullName 'X-Curse-Project-ID'
+        if ($cid -notmatch '^\d{1,9}$') { $cid = $null }   # left as "XXXXX" or "@project-id@" by its author: one such addon must not stop the whole search
         # curseId may be a list: one download can hold folders from several CurseForge projects.
         $k = $known | Where-Object { $_.folder -eq $dir.Name -or ($cid -and (@($_.curseId) | ForEach-Object { [string]$_ }) -contains $cid) } | Select-Object -First 1
         if ($k) {
@@ -970,7 +984,7 @@ function New-GithubEntry($config, $link) {
         if ($_.Exception.Message -like '*(404)*') { throw "$repo has no published releases to download." }
         throw "GitHub couldn't be checked for $repo. ($($_.Exception.GetBaseException().Message))"
     }
-    if ($latest.file -match $config.flavor) { $entry | Add-Member -NotePropertyName assetPattern -NotePropertyValue "-$($config.flavor)\.zip$" }
+    if ($latest.file -match "-$($config.flavor)\.zip$") { $entry | Add-Member -NotePropertyName assetPattern -NotePropertyValue "-$($config.flavor)\.zip$" }
     return $entry
 }
 
