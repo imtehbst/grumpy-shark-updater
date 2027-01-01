@@ -545,7 +545,7 @@ if ($what -eq 'check')  { Get-AddonStatus $cf $a (Read-State) $work | Out-Null }
     function Whole($dir) {
         $v = @('TwoA', 'TwoB', 'TwoOld', 'TwoNew' | ForEach-Object { if (Test-Path -LiteralPath (Join $dir $_)) { Ver $dir $_ } else { '-' } }) -join ','
         if ((Test-Path -LiteralPath (Join $dir 'TwoA')) -and -not (Test-Path -LiteralPath (Join $dir 'TwoA' 'Libs' 'x.lua'))) { $v += ' TwoA is half' }
-        "$v$(@(Get-ChildItem -LiteralPath $dir -Force | Where-Object { $_.Name -notin 'TwoA', 'TwoB', 'TwoOld', 'TwoNew', 'addons-folder.txt' } | ForEach-Object { " +$($_.Name)" }))"
+        "$v$(@(Get-ChildItem -LiteralPath $dir -Force | Where-Object { $_.Name -notin 'TwoA', 'TwoB', 'TwoOld', 'TwoNew', 'addons-folder.txt', 'added-folders.txt' } | ForEach-Object { " +$($_.Name)" }))"
     }
     function Start-Fresh($what) {
         Get-ChildItem -LiteralPath $BackupRoot -Force | Remove-Item -Recurse -Force

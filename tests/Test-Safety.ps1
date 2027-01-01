@@ -88,6 +88,8 @@ try {
             }
             $script:Worker = $null
             $r = Invoke-Background { $Root }
+            $list = New-Object Collections.ArrayList; Invoke-Background { param($c, $t) [void]$t.Add($c) } @('line', $list)   # how Undo hands back what to tell
+            if ($list.Count -ne 1) { throw 'the list did not come back' }
             $script:Worker.Dispose(); $script:Worker = $null
             if ((Split-Path $r -Leaf) -ne (Split-Path $odd -Leaf)) { throw "worker answered '$r'" }
         } }
@@ -132,11 +134,117 @@ try {
     (Start-Text @()).WaitForExit(60000) | Out-Null
     Check ($moved -and (Ver 'Mine') -eq 'new') "another AddOns folder found while offline: the next run updates it ($(Ver 'Mine'))"
     $ast = [Management.Automation.Language.Parser]::ParseFile((Join $src 'Addon-Updater.ps1'), [ref]$null, [ref]$null)
-    . ([scriptblock]::Create($ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Set-AddonsPath' }, $true).Extent.Text))
+    foreach ($name in 'Set-AddonsPath', 'Confirm-Folder', 'Restart-Window') {
+        . ([scriptblock]::Create($ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }.GetNewClosure(), $true).Extent.Text))
+    }
     function Show-Folder { }
     $config = $cf; $state = @{ Mine = 'v2' }; Save-State $state
-    Set-AddonsPath $ap
+    [void](Set-AddonsPath $ap)
     Check ($state.Count -eq 0 -and (Read-State).Count -eq 0) 'the window forgets the old folder''s versions too'
+
+    # ---------- Change folder: another WoW version's folder ----------
+    foreach ($case in @(
+            @('C:\World of Warcraft\_retail_\Interface\AddOns', '_retail_'), @('D:/WoW/_classic_era_/Interface/AddOns/', '_classic_era_'), @('C:\WoW\_RETAIL_\interface\addons', '_RETAIL_'),
+            @('C:\World of Warcraft\_forever_\Interface\AddOns', ''), @('C:\WoW\_Forever_\Interface\AddOns\', ''), @('D:\_games_\WoW\_forever_\Interface\AddOns', ''),
+            @('D:\_games_\My WoW\Interface\AddOns', ''), @('D:\Games\WoW\Interface\AddOns', ''), @('E:\_backup_\AddOns', ''), @('', ''))) {
+        Check ("$(Get-OtherGame $case[0])" -ceq $case[1]) "'$($case[0])' belongs to another WoW version: '$($case[1])'"
+    }
+    # The real question needs the window, so a stand-in answers. Its words and the default button come from the real call.
+    $real = ${function:Confirm-Folder}.ToString()
+    . ([scriptblock]::Create('function Confirm-Folder($path) {' + $real.Substring($real.IndexOf('$game =')).Replace('[Windows.Forms.MessageBox]::Show(', 'Ask (') + '}'))
+    function Ask($a) { $script:asked = $a; $script:answer }
+    $retail = Join $box '_retail_' 'Interface' 'AddOns'; $config.addonsPath = $ap; Save-Config $config; $state = @{ Mine = 'v2' }; Save-State $state
+    $script:answer = 'No'; $script:asked = $null; $ok = Set-AddonsPath $retail
+    Check (-not $ok -and $asked[0] -like '*another version of WoW (_retail_)*Use it anyway?' -and $asked[4] -eq 'Button2' -and $config.addonsPath -eq $ap -and (Read-Config).addonsPath -eq $ap -and (Read-State).Mine -eq 'v2') 'picking _retail_ and saying No (the default) changes nothing'
+    $script:answer = 'Yes'; $ok = Set-AddonsPath $retail
+    Check ($ok -and (Read-Config).addonsPath -eq $retail) 'saying Yes uses it'
+    $script:asked = $null; $ok = Set-AddonsPath $ap
+    Check ($ok -and -not $asked -and (Read-Config).addonsPath -eq $ap) 'a folder with another layout is taken without a question'
+
+    # ---------- Undo: folders the update added ----------
+    function Start-Undo($others) {
+        Get-ChildItem -LiteralPath $ap, $BackupRoot -Force | Remove-Item -Recurse -Force
+        $script:a = [pscustomobject]@{ name = 'Mine'; source = 'github'; folder = 'Mine'; folders = @('Mine'); hold = $false }
+        $script:cf = [pscustomobject]@{ addonsPath = $ap; flavor = 'forever'; addons = @($a) + @($others) }
+        New-Toc (Join $ap 'Mine') '## Version: old'
+        $script:bk = New-BackupPath
+        Install-Addon $cf $a (New-Latest "u$([guid]::NewGuid().ToString('N'))" 'Mine/Mine.toc', 'MineNew/MineNew.toc', 'MineLib/MineLib.toc') (New-WorkFolder) $bk | Out-Null
+        $script:tell = New-Object Collections.ArrayList
+    }
+    $line = '{0} was added by that update and is still there. Remove it if the addon misbehaves.'
+    Start-Undo; $names = @(Restore-LastBackup $cf $tell)
+    Check (($names -join ',') -eq 'Mine' -and (@($tell | Sort-Object) -join '|') -eq "$($line -f 'MineLib')|$($line -f 'MineNew')") "Undo tells about both added folders ($($tell -join '|'))"
+    Check ((Ver 'Mine') -eq 'old' -and (Ver 'MineNew') -eq 'new' -and (Ver 'MineLib') -eq 'new') 'and deletes neither'
+    Start-Undo ([pscustomobject]@{ name = 'Other'; folder = 'MineLib' }); Remove-Folder (Join $ap 'MineNew')
+    [void](Restore-LastBackup $cf $tell)
+    Check ($tell.Count -eq 0) "not about one that is gone, or one that another addon on the list uses ($($tell -join '|'))"
+    Start-Undo   # a second addon in the same update, installed for the first time: nothing of it is undone, so nothing to tell
+    $b = [pscustomobject]@{ name = 'Fresh'; folder = 'Fresh' }; $cf.addons += $b
+    Install-Addon $cf $b (New-Latest 'fresh' 'Fresh/Fresh.toc') (New-WorkFolder) $bk | Out-Null
+    [IO.File]::AppendAllText((Join $bk 'added-folders.txt'), "{ cut off`r`n")
+    [void](Restore-LastBackup $cf $tell)
+    Check ($tell.Count -eq 2 -and ($tell -join '') -notlike '*Fresh*') 'an addon that update installed for the first time is not mentioned, and a damaged line is skipped'
+    Start-Undo; [IO.File]::Delete((Join $bk 'added-folders.txt')); [void](Restore-LastBackup $cf $tell)
+    Check ((Ver 'Mine') -eq 'old' -and $tell.Count -eq 0) 'a backup from an older version, with no such note, is undone as before'
+    $bare = Join $BackupRoot '2026-01-01_000000'; New-Item -ItemType Directory $bare | Out-Null
+    foreach ($n in 'addons-folder.txt', 'added-folders.txt') { [IO.File]::WriteAllText((Join $bare $n), 'x') }
+    Remove-OldBackups
+    Check (-not (Test-Path -LiteralPath $bare)) 'tidying deletes a backup with only notes in it'
+
+    # ---------- the text version beside an open window ----------
+    Start-Undo; $a.hold = $false; $a.folders = @('Mine'); Save-Config $cf
+    $script:RereadList = $true
+    $mem = Read-Config   # what the text version read when it started
+    $cf.addons = @($cf.addons[0], [pscustomobject]@{ name = 'Added'; folder = 'Added'; hold = $false }); $cf.addons[0].hold = $true; Save-Config $cf   # the window adds one and unticks another
+    Install-Addon $mem $mem.addons[0] (New-Latest 'beside' 'Mine/Mine.toc', 'MineNew/MineNew.toc') (New-WorkFolder) (New-BackupPath) | Out-Null
+    $now = Read-Config
+    Check (($now.addons.name -join ',') -eq 'Mine,Added' -and $now.addons[0].hold -eq $true -and ($now.addons[0].folders -join ',') -eq 'Mine,MineNew') "an update in the text version keeps what the window saved meanwhile ($($now.addons.name -join ','))"
+    $now.addons[0].hold = $false; Save-Config $now
+    [void](Restore-LastBackup $mem)
+    $now = Read-Config
+    Check (($now.addons.name -join ',') -eq 'Mine,Added' -and $now.addons[0].hold -eq $true -and -not $now.addons[1].hold) 'so does Undo there, and it still switches the addon off'
+    $script:RereadList = $false
+
+    # ---------- one window at a time ----------
+    # Other PowerShells stand in for other windows: each says what it got, then holds it until told to stop (or is killed).
+    [IO.File]::WriteAllText((Join $app 'UpdaterCore.ps1'), $core)
+    [IO.File]::WriteAllText((Join $app 'win.ps1'), @'
+param($core, $out, [int]$wait)
+. $core
+$l = Enter-OneWindow $wait
+[IO.File]::WriteAllText("$out.tmp", $(if ($l) { 'mine' } else { 'taken' })); [IO.File]::Move("$out.tmp", $out)
+if ($l) { for ($i = 0; $i -lt 600 -and -not [IO.File]::Exists("$out.stop"); $i++) { Start-Sleep -Milliseconds 100 } }
+Exit-OneWindow $l
+'@)
+    function Open-Win($n, $wait = 0, $from = $app) { Start-Process $exe @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join $app 'win.ps1')`"", "`"$(Join $from 'UpdaterCore.ps1')`"", "`"$(Join $box $n)`"", $wait) -NoNewWindow -PassThru }
+    function Read-Win($n) { $f = Join $box $n; for ($i = 0; $i -lt 400 -and -not [IO.File]::Exists($f); $i++) { Start-Sleep -Milliseconds 50 }; if ([IO.File]::Exists($f)) { [IO.File]::ReadAllText($f) } else { 'no answer' } }
+    $w1 = Open-Win 'w1'; $r1 = Read-Win 'w1'
+    Check ($r1 -eq 'mine' -and -not (Enter-OneWindow)) 'a second window is refused while the first is open'
+    $w2 = Open-Win 'w2' 0 $odd; $r2 = Read-Win 'w2'; [IO.File]::WriteAllText((Join $box 'w2.stop'), '')
+    Check ($r2 -eq 'mine') 'an updater in another folder has its own'
+    $p = Start-Text '-Notify', '-NotifyDelay', '0', '-NoticeSeconds', '0'
+    Check ($p.WaitForExit(60000)) 'the sign-in check runs beside an open window'
+    $keep = New-Object Threading.Mutex $false, "Local\GrumpySharkUpdater-$((Get-FullPath $Root).ToLowerInvariant() -replace '[\\/:]', '_')"   # keeps the lock in being, so the next one sees it was abandoned
+    $w1.Kill(); $w1.WaitForExit()
+    $l = Enter-OneWindow 5000
+    Check ([bool]$l) 'a window that crashed does not keep the next one out'
+    $keep.Dispose()
+    # the self-update: this window lets go, then starts the new one
+    $script:oneWindow = $l; $script:started = $null; if (-not $env:WINDIR) { $env:WINDIR = $box }
+    $w3 = Open-Win 'w3' 10000   # waiting already, like a new window that is quicker than the old one
+    Start-Sleep -Milliseconds 1500
+    $early = [IO.File]::Exists((Join $box 'w3'))
+    function Start-Process { $script:started = "$args"; $script:heldThen = [bool]$script:oneWindow }
+    Restart-Window
+    Remove-Item function:Start-Process
+    Check (-not $early -and (Read-Win 'w3') -eq 'mine') 'self-update: the new window waits for the old one, then opens'
+    Check (-not $script:heldThen -and $script:started -like '*-Reopen') "and it is started with -Reopen after the lock is let go ($script:started)"
+    $t = Measure-Command { $l = Enter-OneWindow 1000 }
+    Check (-not $l -and $t.TotalMilliseconds -ge 900 -and $t.TotalMilliseconds -lt 8000) 'and it gives up when the old one never closes'
+    [IO.File]::WriteAllText((Join $box 'w3.stop'), ''); [void]$w3.WaitForExit(20000)
+    $l = Enter-OneWindow 5000; Check ([bool]$l) 'closed: the next window opens'; Exit-OneWindow $l; Exit-OneWindow $null
+    $text = [IO.File]::ReadAllText((Join $src 'Update-Addons.ps1'))
+    Check ($text -notlike '*OneWindow*') 'the text version and the sign-in check never take the lock'
 } finally {
     $env:TEMP = $oldTemp
     Remove-Item -LiteralPath $box -Recurse -Force -ErrorAction SilentlyContinue

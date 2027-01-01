@@ -3,12 +3,39 @@
   Tick "Update" to let an addon update; untick to keep it on the version you have.
   -Screenshot <png> : check, save a picture of the window, and close (used for previews).
 #>
-param([string]$Screenshot, [switch]$FindShot)   # -FindShot: also open Find my addons, save its picture, press "Add ticked"
+# -FindShot: also open Find my addons, save its picture, press "Add ticked"
+# -Reopen: started by the window before this one after it updated itself; waits for that one to close. Older versions start newer ones, so keep this name.
+param([string]$Screenshot, [switch]$FindShot, [switch]$Reopen)
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'UpdaterCore.ps1')
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 [Windows.Forms.Application]::EnableVisualStyles()
+
+# Brings the window that is already open to the front. False when that didn't work.
+function Show-OpenWindow {
+    try {
+        $p = @(Get-Process -Name powershell -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $PID -and $_.MainWindowTitle -like 'Grumpy Shark Addon Updater*' })
+        if ($p.Count -ne 1) { return $false }   # none seen, or one from another folder too: can't tell which
+        $w = Add-Type -PassThru -Namespace Gsu -Name Win -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+[DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int how);
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+'@
+        $h = $p[0].MainWindowHandle
+        if ($w::IsIconic($h)) { [void]$w::ShowWindowAsync($h, 9) }   # 9: back from the taskbar
+        return $w::SetForegroundWindow($h)
+    } catch { return $false }
+}
+
+$oneWindow = $null
+if (-not $Screenshot) {
+    $oneWindow = Enter-OneWindow $(if ($Reopen) { 10000 } else { 0 })
+    if (-not $oneWindow) {
+        if (-not (Show-OpenWindow)) { [void][Windows.Forms.MessageBox]::Show('Grumpy Shark Updater is already open. Look for it on your taskbar.', 'Grumpy Shark Addon Updater', 'OK', 'Information') }
+        exit
+    }
+}
 
 try { $config = Read-Config }
 catch { [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Grumpy Shark Addon Updater', 'OK', 'Error'); exit 1 }
@@ -232,11 +259,22 @@ function Show-Folder {
     return $ok
 }
 
+# Asks first when a folder belongs to another WoW version, such as _retail_. No is the default.
+function Confirm-Folder($path) {
+    $game = Get-OtherGame $path
+    if (-not $game) { return $true }
+    $ans = [Windows.Forms.MessageBox]::Show("This looks like the addons folder for another version of WoW ($game). This updater only installs WoW Forever addons, which could break your addons there. Use it anyway?", 'Change folder', 'YesNo', 'Warning', 'Button2')
+    return $ans -eq 'Yes'
+}
+
+# Every change of the AddOns folder comes through here. False when the player said no.
 function Set-AddonsPath($path) {
+    if (-not (Confirm-Folder $path)) { return $false }
     $config | Add-Member -NotePropertyName addonsPath -NotePropertyValue $path -Force
     Save-Config $config
     $script:state = @{}; Save-State $state   # versions belong to the old folder
     Show-Folder | Out-Null
+    return $true
 }
 
 function Get-InstalledText($addon) {
@@ -457,7 +495,7 @@ function Show-FindDialog {
 # ---------- first run: find the AddOns folder ----------
 if (-not $config.addonsPath -or -not (Test-Path -LiteralPath $config.addonsPath)) {
     $found = Find-AddonsPath
-    if ($found) { Set-AddonsPath $found }
+    if ($found) { [void](Set-AddonsPath $found) }
 }
 Show-Folder | Out-Null
 
@@ -495,10 +533,15 @@ $btnFolder.add_Click({
         [Windows.Forms.MessageBox]::Show("That doesn't look like an AddOns folder:`n$path", 'Change folder', 'OK', 'Warning') | Out-Null
         return
     }
-    Set-AddonsPath $path
+    if (-not (Set-AddonsPath $path)) { return }
     foreach ($row in $grid.Rows) { Set-RowStatus $row }
     Invoke-Check
 })
+# After updating itself: a new window in place of this one. It can't open while this one holds the lock.
+function Restart-Window {
+    Exit-OneWindow $script:oneWindow; $script:oneWindow = $null
+    Start-Process (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe') "-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -Reopen"
+}
 $btnFind.add_Click({ if (-not $script:busy) { Show-FindDialog } })
 $newVer.add_LinkClicked({
     if ($script:busy) { return }
@@ -512,7 +555,7 @@ $newVer.add_LinkClicked({
         $status.ForeColor = $coral; Start-Process $u.url; return
     }
     Set-Busy $false 'Updated - reopening...'
-    Start-Process (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe') "-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`""
+    Restart-Window
     $form.Close()
 })
 
@@ -534,7 +577,8 @@ $btnUndo.add_Click({
     $ans = [Windows.Forms.MessageBox]::Show('Put back the addon versions from before the last update?', 'Undo last update', 'YesNo', 'Question')
     if ($ans -ne 'Yes') { return }
     Set-Busy $true 'Putting the old versions back...'
-    try { $names = @(Invoke-Background { param($c) Restore-LastBackup $c } @(,$config)) }
+    $tell = New-Object Collections.ArrayList
+    try { $names = @(Invoke-Background { param($c, $t) Restore-LastBackup $c $t } @($config, $tell)) }
     catch { [Windows.Forms.MessageBox]::Show("Couldn't undo: $($_.Exception.Message)", 'Undo last update', 'OK', 'Warning') | Out-Null; return }
     finally { Set-Busy $false '' }
     if (-not $names) { $status.Text = 'Nothing to undo.'; return }
@@ -542,6 +586,7 @@ $btnUndo.add_Click({
     foreach ($row in $grid.Rows) { $row.Cells['On'].Value = -not $row.Tag.hold }
     Invoke-Check
     $status.Text = "Restored: $($names -join ', '). Their updates are switched off - tick them to update again."
+    if ($tell.Count) { [void][Windows.Forms.MessageBox]::Show(($tell -join "`n`n"), 'Undo last update', 'OK', 'Information') }
 })
 
 $form.add_Shown({
@@ -571,5 +616,5 @@ $form.add_Shown({
 $form.add_FormClosing({ param($s, $e) if ($script:busy) { $e.Cancel = $true; $status.Text = 'Hang on, still working - close me when this finishes.' } })
 
 $form.Height += 24   # room for the startup tick box; done after layout so the list stretches and the buttons move down
-[void]$form.ShowDialog()
+try { [void]$form.ShowDialog() } finally { Exit-OneWindow $oneWindow }
 Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
