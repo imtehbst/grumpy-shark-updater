@@ -60,9 +60,9 @@ try {
     $latest = @{ version = '3'; url = ([uri]$zip).AbsoluteUri; file = 'Multi-3.zip' }
     # 'old' or 'new' when all 8 files are there with that version and nothing else is; otherwise what is wrong
     function Get-Set($dir) {
-        $all = @(Get-ChildItem -LiteralPath $dir -Recurse -File -Force | Where-Object { $_.Name -ne 'addons-folder.txt' })
+        $all = @(Get-ChildItem -LiteralPath $dir -Recurse -File -Force | Where-Object { $_.Name -notin 'addons-folder.txt', 'added-folders.txt' })
         $v = @($all | ForEach-Object { (Get-Content -LiteralPath $_.FullName -Raw).Trim() -replace '^## Version: ' } | Sort-Object -Unique)
-        if ($all.Count -eq 8 -and $v.Count -eq 1 -and @(Get-ChildItem -LiteralPath $dir -Force | Where-Object { $_.Name -ne 'addons-folder.txt' }).Count -eq 2) { $v[0] } else { "MIXED ($($all.Count) files: $($v -join ', '))" }
+        if ($all.Count -eq 8 -and $v.Count -eq 1 -and @(Get-ChildItem -LiteralPath $dir -Force | Where-Object { $_.Name -notin 'addons-folder.txt', 'added-folders.txt' }).Count -eq 2) { $v[0] } else { "MIXED ($($all.Count) files: $($v -join ', '))" }
     }
     function Reset-Old {
         Get-ChildItem -LiteralPath "$box\AddOns", "$box\app\backups" -Force | Remove-Item -Recurse -Force
