@@ -207,6 +207,33 @@ try {
         $script:RereadList = $false
     }
 
+    # A folder the update only overwrote (the player's own, or another addon's) is not the addon's after Undo, so a later update never takes it out.
+    function Start-Lib($others) {
+        Start-Undo $others; Get-ChildItem -LiteralPath $ap, $BackupRoot -Force | Remove-Item -Recurse -Force
+        New-Toc (Join $ap 'Mine') '## Version: old'; New-Toc (Join $ap 'Lib') '## Version: theirs'; $a.folders = @('Mine'); $a.hold = $false; Save-Config $cf
+    }
+    function Up([string[]]$f) { Install-Addon $cf $a (New-Latest "lib$([guid]::NewGuid().ToString('N'))" @($f | ForEach-Object { "$_/$_.toc" })) (New-WorkFolder) (New-BackupPath) | Out-Null }
+    $other = [pscustomobject]@{ name = 'LibAddon'; folder = 'Lib'; folders = @('Lib'); hold = $false }
+    foreach ($beside in $false, $true) {
+        foreach ($case in @(
+                @{ what = "the player's own folder"; do = { Up 'Mine', 'Lib'; [void](Restore-LastBackup $cf $tell) } },
+                @{ what = "the player's own folder, two updates undone"; do = { Up 'Mine', 'Lib'; Up 'Mine'; [void](Restore-LastBackup $cf $tell); [void](Restore-LastBackup $cf $tell) } },
+                @{ what = 'killed before the list was saved, with a folder added too'; do = { Up 'Mine', 'Lib', 'New'; $a.folders = @('Mine'); Save-Config $cf; [void](Restore-LastBackup $cf $tell) }; last = 'Mine', 'New' },
+                @{ what = "another addon's folder, that addon no longer tracked"; others = $other; do = { Up 'Mine', 'Lib', 'New'; Up 'Mine', 'New'; [void](Restore-LastBackup $cf $tell); [void](Restore-LastBackup $cf $tell); $cf.addons = @($a); Save-Config $cf }; last = 'Mine', 'New' })) {
+            Start-Lib $case.others; $script:RereadList = $beside
+            . $case.do
+            $back = Ver 'Lib'; $list = @((Read-Config).addons)[0]; $was = @($list.folders) -join ','
+            Up $(if ($case.last) { $case.last } else { 'Mine' })
+            $script:RereadList = $false
+            Check ($back -eq 'theirs' -and (Ver 'Lib') -eq 'theirs' -and $list.hold -and @($list.folders) -notcontains 'Lib' -and (Ver 'Mine') -eq 'new') "overwritten, undone, updated again ($($case.what); beside a window: $beside): left alone ($was)"
+        }
+    }
+    # A line that doesn't say whose the folders were changes nothing in the list.
+    Start-Lib; Up 'Mine', 'Lib'
+    [IO.File]::WriteAllText((Join @(Get-Backups)[0].FullName 'added-folders.txt'), "{`"addon`":`"Mine`",`"had`":[`"Mine`",`"Lib`"],`"added`":[]}`r`n`r`n")
+    [void](Restore-LastBackup $cf $tell)
+    Check ((@($a.folders | Sort-Object) -join ',') -eq 'Lib,Mine' -and $a.hold -and (Ver 'Lib') -eq 'theirs') 'a note without whose folders they were: Undo works and leaves the list as it is'
+
     # ---------- a drive that isn't there ----------
     # Join-Path is an error then. The window used to stop before it opened, with no message.
     [IO.File]::WriteAllText((Join $app 'UpdaterCore.ps1'), $core)   # the real Find-AddonsPath again

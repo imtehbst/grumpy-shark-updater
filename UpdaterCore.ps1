@@ -216,16 +216,18 @@ function Save-Config($config) {
     Write-FileRetry $ConfigPath ($config | ConvertTo-Json -Depth 5)
 }
 
-# Saves one setting of these addons. The window is the only one open, so its list is the newest. The text version and the sign-in
+# Saves these settings (one or more names) of these addons. The window is the only one open, so its list is the newest. The text version and the sign-in
 # check can run beside it: they put just their own change into the list as it is on disk now, or they'd undo what the window saved.
 $script:RereadList = $false
-function Save-AddonSetting($config, $addons, $field) {
+function Save-AddonSetting($config, $addons, $fields) {
     if (-not $script:RereadList) { Save-Config $config; return }
     for ($i = 1; $true; $i++) {   # the window may be halfway through saving it
         try { $now = Read-Config; break } catch { if ($i -ge 5) { throw }; Start-Sleep -Milliseconds 300 }
     }
     foreach ($a in $addons) {
-        foreach ($x in $now.addons | Where-Object { $_.name -eq $a.name }) { $x | Add-Member -NotePropertyName $field -NotePropertyValue $a.$field -Force }
+        foreach ($x in $now.addons | Where-Object { $_.name -eq $a.name }) {
+            foreach ($field in $fields | Where-Object { $a.PSObject.Properties[$_] }) { $x | Add-Member -NotePropertyName $field -NotePropertyValue $a.$field -Force }
+        }
     }
     Save-Config $now
 }
@@ -597,14 +599,16 @@ function Get-OtherFolder($backup, $config) {
 }
 
 # Folders an update adds have no old version, so Undo leaves them where they are. The backup remembers them, so Undo can say so.
-# It also remembers folders the update took out, so that after an Undo they belong to the addon again (Set-Undone).
-# One line of JSON per updated addon with either: its name, the folders it had, the folders the update added.
+# It also remembers which folders were the addon's own before the update, so that Undo can put its list of folders back (Set-Undone).
+# One line of JSON per updated addon whose folders changed: its name, the folders that were there (had), those of them that were
+# its own (the rest are the player's or another addon's, overwritten by the update), the folders the update added.
 $script:AddedFile = 'added-folders.txt'
 
 function Save-AddedFolders($backup, $addon, $steps) {
     $had = @($steps | Where-Object { $_.had } | ForEach-Object { $_.name }); $added = @($steps | Where-Object { $_.from -and -not $_.had } | ForEach-Object { $_.name })
-    if (-not $had -or -not ($added -or ($steps | Where-Object { $_.had -and -not $_.from }))) { return }   # nothing to undo, or the same folders as before
-    try { [IO.File]::AppendAllText((Get-FullPath (Join-Path $backup $script:AddedFile)), (@{ addon = $addon.name; had = $had; added = $added } | ConvertTo-Json -Compress) + "`r`n", [Text.Encoding]::UTF8) }
+    $mine = @($addon.folder) + @($addon.folders); $own = @($had | Where-Object { $mine -contains $_ })
+    if (-not $had -or -not ($added -or $own.Count -lt $had.Count -or ($steps | Where-Object { $_.had -and -not $_.from }))) { return }   # nothing to undo, or the same folders as before
+    try { [IO.File]::AppendAllText((Get-FullPath (Join-Path $backup $script:AddedFile)), (@{ addon = $addon.name; had = $had; own = $own; added = $added } | ConvertTo-Json -Compress) + "`r`n", [Text.Encoding]::UTF8) }
     catch { }   # only a hint: never in the way of an update
 }
 
@@ -660,7 +664,8 @@ function Switch-Folders($dir, $steps) {
 }
 
 # After an undo: forget the versions, and switch the restored addons' updates off, or the next "Update now" reinstalls the version just undone.
-# $backup: where the folders came from. Those the undone update had taken out are the addon's again, or the next update would leave them behind.
+# $backup: where the folders came from. Each addon's list of folders goes back too: one the undone update took out is the addon's again, or the
+# next update would leave it behind; one the update only overwrote (the player's, or another addon's) isn't, or the next update could take it out.
 function Set-Undone($config, $names, $state, $backup) {
     Remove-Item -LiteralPath $StatePath -ErrorAction SilentlyContinue   # next check re-reads versions from the TOC files
     if ($state) { $state.Clear() }
@@ -668,16 +673,17 @@ function Set-Undone($config, $names, $state, $backup) {
     foreach ($a in $off) { $a | Add-Member -NotePropertyName hold -NotePropertyValue $true -Force }
     $f = if ($backup) { Join-Path $backup $script:AddedFile }
     if ($f -and (Test-Path -LiteralPath $f)) {
-        $more = @(foreach ($line in [IO.File]::ReadAllLines((Get-FullPath $f))) {
+        foreach ($line in [IO.File]::ReadAllLines((Get-FullPath $f))) {
             try { $r = $line | ConvertFrom-Json } catch { continue }
+            if (-not $r -or -not $r.PSObject.Properties['own']) { continue }   # can't tell whose they were: leave the list as it is
             foreach ($a in $off | Where-Object { $_.name -eq $r.addon }) {
-                $back = @($r.had | Where-Object { $names -contains $_ -and @($a.folders) -notcontains $_ })
-                if ($back) { $a | Add-Member -NotePropertyName folders -NotePropertyValue @(@($a.folders) + $back | Where-Object { $_ }) -Force; $a }
+                $own = @($r.own | Where-Object { $_ -and $names -contains $_ })
+                $keep = @($a.folders | Where-Object { $_ -and ($names -notcontains $_ -or $r.had -notcontains $_ -or $own -contains $_) })
+                $a | Add-Member -NotePropertyName folders -NotePropertyValue @($keep + @($own | Where-Object { $keep -notcontains $_ })) -Force
             }
-        })
-        if ($more) { Save-AddonSetting $config $more 'folders' }
+        }
     }
-    Save-AddonSetting $config $off 'hold'
+    Save-AddonSetting $config $off 'hold', 'folders'   # in one save: cut off between two, the addon might not be found here again
 }
 
 # Sorts out work that was cut off: a half-done update goes back to the old version, a half-done undo is finished. Never throws.
@@ -921,7 +927,7 @@ function Find-NewAddons($config) {
     foreach ($dir in Get-AddonDirs $config.addonsPath) {
         if ($trackedDirs -contains $dir.Name) { continue }
         $cid = Get-TocField $dir.FullName 'X-Curse-Project-ID'
-        if ($cid -notmatch '^\d{1,9}$') { $cid = $null }   # left as "XXXXX" or "@project-id@" by its author: one such addon must not stop the whole search
+        if ($cid -notmatch '^[0-9]{1,9}$') { $cid = $null }   # left as "XXXXX" or "@project-id@" by its author: one such addon must not stop the whole search
         # curseId may be a list: one download can hold folders from several CurseForge projects.
         $k = $known | Where-Object { $_.folder -eq $dir.Name -or ($cid -and (@($_.curseId) | ForEach-Object { [string]$_ }) -contains $cid) } | Select-Object -First 1
         if ($k) {
