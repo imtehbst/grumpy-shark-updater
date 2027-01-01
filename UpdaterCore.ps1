@@ -178,16 +178,21 @@ function Find-AddonsPath($flavorDir = '_forever_') {
     $roots = @()
     foreach ($key in 'HKLM:\SOFTWARE\WOW6432Node\Blizzard Entertainment\World of Warcraft', 'HKLM:\SOFTWARE\Blizzard Entertainment\World of Warcraft') {
         $p = (Get-ItemProperty $key -ErrorAction SilentlyContinue).InstallPath
-        if ($p) { $roots += (Split-Path $p.TrimEnd('\') -Parent) }   # InstallPath points at a flavor folder like _retail_
+        if ($p) { $roots += $p.TrimEnd('\') -replace '\\[^\\]*$' }   # InstallPath points at a flavor folder like _retail_
     }
     foreach ($d in (Get-PSDrive -PSProvider FileSystem).Root) {
         $roots += "${d}World of Warcraft", "${d}Program Files (x86)\World of Warcraft", "${d}Program Files\World of Warcraft", "${d}Games\World of Warcraft"
     }
     foreach ($r in $roots | Select-Object -Unique) {
-        $a = Join-Path $r "$flavorDir\Interface\AddOns"
+        $a = "$($r.TrimEnd('\'))\$flavorDir\Interface\AddOns"   # not Join-Path: that is an error when the drive isn't there (unplugged), and the window then never opens
         if (Test-Path -LiteralPath $a) { return $a }
     }
     return $null
+}
+
+# The game folder (like _retail_) a path's addons belong to, when that isn't WoW Forever. Nothing for any other layout.
+function Get-OtherGame($path) {
+    if ("$path" -match '[\\/](_[^\\/]+_)[\\/]+Interface[\\/]+AddOns[\\/]*$' -and $Matches[1] -ne '_forever_') { $Matches[1] }
 }
 
 function Write-FileRetry($path, $text) {
@@ -209,6 +214,22 @@ function Save-Config($config) {
     } catch { $false }
     if ($good) { Copy-Item -LiteralPath $ConfigPath -Destination "$ConfigPath.bak" -Force }
     Write-FileRetry $ConfigPath ($config | ConvertTo-Json -Depth 5)
+}
+
+# Saves these settings (one or more names) of these addons. The window is the only one open, so its list is the newest. The text version and the sign-in
+# check can run beside it: they put just their own change into the list as it is on disk now, or they'd undo what the window saved.
+$script:RereadList = $false
+function Save-AddonSetting($config, $addons, $fields) {
+    if (-not $script:RereadList) { Save-Config $config; return }
+    for ($i = 1; $true; $i++) {   # the window may be halfway through saving it
+        try { $now = Read-Config; break } catch { if ($i -ge 5) { throw }; Start-Sleep -Milliseconds 300 }
+    }
+    foreach ($a in $addons) {
+        foreach ($x in $now.addons | Where-Object { $_.name -eq $a.name }) {
+            foreach ($field in $fields | Where-Object { $a.PSObject.Properties[$_] }) { $x | Add-Member -NotePropertyName $field -NotePropertyValue $a.$field -Force }
+        }
+    }
+    Save-Config $now
 }
 
 function Read-State {
@@ -527,8 +548,8 @@ function Repair-Leftovers($dir) {
 function Get-AddonDirs($dir) { Get-ChildItem -LiteralPath $dir -Directory | Where-Object { $_.Name -notlike $script:SidePattern } }
 
 # True when there is any file in $dir. A folder that can't be read counts as having files, so it is never taken for empty.
-function Test-HasFiles($dir, $except = '') {
-    try { $e = [IO.Directory]::EnumerateFiles((Get-FullPath $dir), '*', 'AllDirectories').GetEnumerator(); try { while ($e.MoveNext()) { if ($e.Current -ne $except) { return $true } }; return $false } finally { $e.Dispose() } }   # closed at once: an open listing blocks renaming the folder
+function Test-HasFiles($dir, $except = @()) {
+    try { $e = [IO.Directory]::EnumerateFiles((Get-FullPath $dir), '*', 'AllDirectories').GetEnumerator(); try { while ($e.MoveNext()) { if ($except -notcontains $e.Current) { return $true } }; return $false } finally { $e.Dispose() } }   # closed at once: an open listing blocks renaming the folder
     catch { return $true }
 }
 
@@ -577,6 +598,33 @@ function Get-OtherFolder($backup, $config) {
     if ($from -and $from -ne (Get-FullPath $config.addonsPath)) { $from }
 }
 
+# Folders an update adds have no old version, so Undo leaves them where they are. The backup remembers them, so Undo can say so.
+# It also remembers which folders were the addon's own before the update, so that Undo can put its list of folders back (Set-Undone).
+# One line of JSON per updated addon whose folders changed: its name, the folders that were there (had), those of them that were
+# its own (the rest are the player's or another addon's, overwritten by the update), the folders the update added.
+$script:AddedFile = 'added-folders.txt'
+
+function Save-AddedFolders($backup, $addon, $steps) {
+    $had = @($steps | Where-Object { $_.had } | ForEach-Object { $_.name }); $added = @($steps | Where-Object { $_.from -and -not $_.had } | ForEach-Object { $_.name })
+    $mine = @($addon.folder) + @($addon.folders); $own = @($had | Where-Object { $mine -contains $_ })
+    if (-not $had -or -not ($added -or $own.Count -lt $had.Count -or ($steps | Where-Object { $_.had -and -not $_.from }))) { return }   # nothing to undo, or the same folders as before
+    try { [IO.File]::AppendAllText((Get-FullPath (Join-Path $backup $script:AddedFile)), (@{ addon = $addon.name; had = $had; own = $own; added = $added } | ConvertTo-Json -Compress) + "`r`n", [Text.Encoding]::UTF8) }
+    catch { }   # only a hint: never in the way of an update
+}
+
+# What to tell after an undo of $names: folders that update added, still there, and not part of another addon on the list.
+function Get-AddedLeft($backup, $config, $names) {
+    $f = Join-Path $backup $script:AddedFile
+    if (-not (Test-Path -LiteralPath $f)) { return }
+    $left = foreach ($line in [IO.File]::ReadAllLines((Get-FullPath $f))) {
+        try { $r = $line | ConvertFrom-Json } catch { continue }
+        if (-not (@($r.had) | Where-Object { $names -contains $_ })) { continue }
+        $others = @($config.addons | Where-Object { $_.name -ne $r.addon } | ForEach-Object { $_.folder; $_.folders } | Where-Object { $_ })
+        @($r.added) | Where-Object { $_ -and $names -notcontains $_ -and $others -notcontains $_ -and (Test-Path -LiteralPath (Join-Path $config.addonsPath $_)) }
+    }
+    $left | Select-Object -Unique | ForEach-Object { "$_ was added by that update and is still there. Remove it if the addon misbehaves." }
+}
+
 # A backup with nothing in it would count as one of the last few and push out a good one.
 function Remove-EmptyBackup($backup) {
     if (-not (Test-Path -LiteralPath $backup) -or (Get-Notes $backup)) { return }
@@ -616,15 +664,26 @@ function Switch-Folders($dir, $steps) {
 }
 
 # After an undo: forget the versions, and switch the restored addons' updates off, or the next "Update now" reinstalls the version just undone.
-function Set-Undone($config, $names, $state) {
+# $backup: where the folders came from. Each addon's list of folders goes back too: one the undone update took out is the addon's again, or the
+# next update would leave it behind; one the update only overwrote (the player's, or another addon's) isn't, or the next update could take it out.
+function Set-Undone($config, $names, $state, $backup) {
     Remove-Item -LiteralPath $StatePath -ErrorAction SilentlyContinue   # next check re-reads versions from the TOC files
     if ($state) { $state.Clear() }
-    foreach ($a in $config.addons) {
-        if (@(@($a.folder) + @($a.folders) | Where-Object { $_ -and $names -contains $_ }).Count) {
-            $a | Add-Member -NotePropertyName hold -NotePropertyValue $true -Force
+    $off = @($config.addons | Where-Object { @(@($_.folder) + @($_.folders) | Where-Object { $_ -and $names -contains $_ }).Count })
+    foreach ($a in $off) { $a | Add-Member -NotePropertyName hold -NotePropertyValue $true -Force }
+    $f = if ($backup) { Join-Path $backup $script:AddedFile }
+    if ($f -and (Test-Path -LiteralPath $f)) {
+        foreach ($line in [IO.File]::ReadAllLines((Get-FullPath $f))) {
+            try { $r = $line | ConvertFrom-Json } catch { continue }
+            if (-not $r -or -not $r.PSObject.Properties['own']) { continue }   # can't tell whose they were: leave the list as it is
+            foreach ($a in $off | Where-Object { $_.name -eq $r.addon }) {
+                $own = @($r.own | Where-Object { $_ -and $names -contains $_ })
+                $keep = @($a.folders | Where-Object { $_ -and ($names -notcontains $_ -or $r.had -notcontains $_ -or $own -contains $_) })
+                $a | Add-Member -NotePropertyName folders -NotePropertyValue @($keep + @($own | Where-Object { $keep -notcontains $_ })) -Force
+            }
         }
     }
-    Save-Config $config
+    Save-AddonSetting $config $off 'hold', 'folders'   # in one save: cut off between two, the addon might not be found here again
 }
 
 # Sorts out work that was cut off: a half-done update goes back to the old version, a half-done undo is finished. Never throws.
@@ -685,7 +744,7 @@ function Repair-Note($note, $backup, $config, $state) {
         $steps = @($folders | Where-Object { $_.saved -or ($_.ours -and -not $_.had) })
     } else { $steps = @($folders | Where-Object { $_.saved }) }
     if ($steps) { Switch-Folders $dir $steps }
-    if ($note.kind -eq 'undo') { $steps = $folders; Set-Undone $config @($folders.name) $state }
+    if ($note.kind -eq 'undo') { $steps = $folders; Set-Undone $config @($folders.name) $state $backup }
     $steps | ForEach-Object { $_.name }
 }
 
@@ -724,6 +783,7 @@ function Install-Addon($config, $addon, $latest, $work, $backup) {
         $note = New-Note $backup 'update' $config $addon.name @(foreach ($s in $steps) {
             @{ name = $s.name; saved = (Split-Path $s.saved -Leaf); had = $s.had; new = [bool]$s.from; old = (Get-NoteVersion $s.target); now = $(if ($s.from) { Get-NoteVersion $s.from } else { '' }) }
         })
+        Save-AddedFolders $backup $addon $steps
         foreach ($s in $steps | Where-Object { $_.had }) {
             Move-Folder $s.target $s.saved
             $s.moved = $true
@@ -750,7 +810,7 @@ function Install-Addon($config, $addon, $latest, $work, $backup) {
     foreach ($s in $steps | Where-Object { $_.extra -and $_.moved }) { Remove-Folder $s.saved }
     Remove-EmptyBackup $backup
     $addon | Add-Member -NotePropertyName folders -NotePropertyValue $new -Force
-    Save-Config $config
+    Save-AddonSetting $config @($addon) 'folders'
     return $new
 }
 
@@ -771,7 +831,7 @@ function Remove-OldBackups {
         if ($good -ge $KeepBackups) { Remove-Folder $b.FullName }
         elseif (-not (Get-AddonDirs $b.FullName | Where-Object { -not (Test-HasFiles $_.FullName) })) { $good++ }
     }
-    Get-ChildItem -LiteralPath $BackupRoot -Directory -ErrorAction SilentlyContinue | Where-Object { -not (Test-HasFiles $_.FullName (Join-Path (Get-FullPath $_.FullName) $script:FromFile)) } | ForEach-Object { Remove-Folder $_.FullName }
+    Get-ChildItem -LiteralPath $BackupRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $d = Get-FullPath $_.FullName; -not (Test-HasFiles $d @((Join-Path $d $script:FromFile), (Join-Path $d $script:AddedFile))) } | ForEach-Object { Remove-Folder $_.FullName }
 }
 
 # Copies what $to doesn't have from $from; never replaces a file. Each file gets its name only once it is whole.
@@ -786,7 +846,8 @@ function Copy-Missing([string]$from, [string]$to) {
 
 # Puts the newest backup's folders back. Returns the folder names restored (empty if no backup).
 # All or nothing: if any folder can't be swapped everything goes back as it was.
-function Restore-LastBackup($config) {
+# $tell: a list that gets the lines to show the player afterwards (see Get-AddedLeft).
+function Restore-LastBackup($config, [Collections.ArrayList]$tell) {
     $left = Repair-Unfinished $config
     Assert-Finished $left $null $left.stuck
     $last = Get-Backups | Select-Object -First 1
@@ -818,10 +879,11 @@ function Restore-LastBackup($config) {
     try {
         Switch-Folders $config.addonsPath $steps
         $names = @($steps | ForEach-Object { $_.name })
-        Set-Undone $config $names
+        Set-Undone $config $names $null $last.FullName
         $done = $true
     } catch { $done = -not ($steps | Where-Object { $_.placed -or $_.moved }); throw }
     finally { Close-Note $note $done }
+    if ($null -ne $tell) { try { foreach ($t in Get-AddedLeft $last.FullName $config $names) { [void]$tell.Add($t) } } catch { } }   # the undo itself is done
     Remove-Folder $last.FullName
     return @($left.fixed + $names | Select-Object -Unique)
 }
@@ -865,6 +927,7 @@ function Find-NewAddons($config) {
     foreach ($dir in Get-AddonDirs $config.addonsPath) {
         if ($trackedDirs -contains $dir.Name) { continue }
         $cid = Get-TocField $dir.FullName 'X-Curse-Project-ID'
+        if ($cid -notmatch '^[0-9]{1,9}$') { $cid = $null }   # left as "XXXXX" or "@project-id@" by its author: one such addon must not stop the whole search
         # curseId may be a list: one download can hold folders from several CurseForge projects.
         $k = $known | Where-Object { $_.folder -eq $dir.Name -or ($cid -and (@($_.curseId) | ForEach-Object { [string]$_ }) -contains $cid) } | Select-Object -First 1
         if ($k) {
@@ -927,7 +990,7 @@ function New-GithubEntry($config, $link) {
         if ($_.Exception.Message -like '*(404)*') { throw "$repo has no published releases to download." }
         throw "GitHub couldn't be checked for $repo. ($($_.Exception.GetBaseException().Message))"
     }
-    if ($latest.file -match $config.flavor) { $entry | Add-Member -NotePropertyName assetPattern -NotePropertyValue "-$($config.flavor)\.zip$" }
+    if ($latest.file -match "-$($config.flavor)\.zip$") { $entry | Add-Member -NotePropertyName assetPattern -NotePropertyValue "-$($config.flavor)\.zip$" }
     return $entry
 }
 
@@ -1001,6 +1064,27 @@ function Set-StartupCheck([bool]$on) {
     $s.IconLocation = "$(Join-Path $Root 'art\grumpy-shark.ico'),0"
     $s.WindowStyle = 7
     $s.Save()
+}
+
+# ---------- one window at a time ----------
+# Two windows each keep the list in memory, and the last one to save wins: an addon added in the other is gone. So each install
+# folder has one window. Windows lets go of the lock by itself when the window's process ends, a crash included.
+# Returns the lock, or nothing when another window has it after $waitMs.
+function Enter-OneWindow([int]$waitMs = 0) {
+    $id = (Get-FullPath $Root).ToLowerInvariant() -replace '[\\/:]', '_'
+    if ($id.Length -gt 180) { $id = $id.Substring($id.Length - 180) }   # a lock's name can be 260 long at most
+    try { $m = New-Object Threading.Mutex $false, "Local\GrumpySharkUpdater-$id" }
+    catch [UnauthorizedAccessException] { return }              # a window run as administrator has it
+    catch { return (New-Object Threading.Mutex $true) }         # no lock to be had: better two windows than none
+    try { $got = $m.WaitOne($waitMs) } catch [Threading.AbandonedMutexException] { $got = $true }   # the last window crashed: it's ours now
+    if ($got) { return $m }
+    $m.Dispose()
+}
+
+function Exit-OneWindow($lock) {
+    if (-not $lock) { return }
+    try { $lock.ReleaseMutex() } catch { }   # let go of already
+    $lock.Dispose()
 }
 
 # Backups sort by name, so a new one must come after all others: with the clock set back it would be tidied away as the oldest,

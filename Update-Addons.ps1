@@ -11,6 +11,7 @@ param([switch]$DryRun, [switch]$Restore, [switch]$Notify, [int]$NotifyDelay = 60
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'UpdaterCore.ps1')
+$script:RereadList = $true   # the window may be open and change the list while this runs
 
 function Write-Line($text, $color = 'Gray') { Write-Host $text -ForegroundColor $color }
 
@@ -60,9 +61,11 @@ if ($Notify) {
 }
 
 if ($Restore) {
-    $names = Restore-LastBackup $config
+    $tell = New-Object Collections.ArrayList
+    $names = Restore-LastBackup $config $tell
     if (-not $names) { Write-Line 'No backups to restore.' Yellow; return }
     $names | ForEach-Object { Write-Line "Restored $_" Green }
+    $tell | ForEach-Object { Write-Line $_ Yellow }
     Write-Line 'Updates for those addons are switched off now; turn them back on in the window (Update tick box).' Yellow
     if (Test-WowRunning) { Write-Line 'WoW is open - type /reload in game to load them.' Yellow }
     return
