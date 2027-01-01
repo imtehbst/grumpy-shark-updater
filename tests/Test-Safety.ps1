@@ -243,6 +243,20 @@ Exit-OneWindow $l
     Check (-not $l -and $t.TotalMilliseconds -ge 900 -and $t.TotalMilliseconds -lt 8000) 'and it gives up when the old one never closes'
     [IO.File]::WriteAllText((Join $box 'w3.stop'), ''); [void]$w3.WaitForExit(20000)
     $l = Enter-OneWindow 5000; Check ([bool]$l) 'closed: the next window opens'; Exit-OneWindow $l; Exit-OneWindow $null
+    # A self-update cut off halfway: this window script with the UpdaterCore.ps1 from before, which has no lock and no Get-OtherGame.
+    # It must still open and take the update again. Its start, end and restart run here in a PowerShell with no core at all.
+    $start = $ast.Find({ param($n) $n -is [Management.Automation.Language.IfStatementAst] -and $n.Extent.Text -like '*= Enter-OneWindow*' }, $true).Extent.Text
+    $end = $ast.Find({ param($n) $n -is [Management.Automation.Language.TryStatementAst] -and $n.Body.Extent.Text -like '*$form.ShowDialog()*' }, $true).Extent.Text
+    $funcs = @('Confirm-Folder', 'Restart-Window' | ForEach-Object { $name = $_; $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }.GetNewClosure(), $true).Extent.Text }) -join "`n"
+    foreach ($part in @(
+            @{ what = 'opens'; code = "`$oneWindow = `$null; `$Screenshot = ''; `$Reopen = `$true`n$start`n'ok'" },
+            @{ what = 'closes'; code = "`$oneWindow = `$null; `$form = [pscustomobject]@{} | Add-Member -PassThru ScriptMethod ShowDialog { }`n$end`n'ok'" },
+            @{ what = 'takes the AddOns folder it finds'; code = "$funcs`nif (Confirm-Folder 'C:\WoW\_forever_\Interface\AddOns') { 'ok' }" },
+            @{ what = 'reopens after the next update'; code = "$funcs`nfunction Start-Process { 'ok' }`nRestart-Window" })) {
+        $ps = [PowerShell]::Create(); $out = @()
+        $msg = Get-Failure { $script:out = @($ps.AddScript("`$ErrorActionPreference = 'Stop'`n$($part.code)").Invoke()) }; $ps.Dispose()
+        Check ($msg -eq '' -and "$script:out" -eq 'ok') "self-update cut off with the old core still there: the window $($part.what) ($msg)"
+    }
     $text = [IO.File]::ReadAllText((Join $src 'Update-Addons.ps1'))
     Check ($text -notlike '*OneWindow*') 'the text version and the sign-in check never take the lock'
 } finally {

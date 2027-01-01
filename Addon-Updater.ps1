@@ -29,7 +29,8 @@ function Show-OpenWindow {
 }
 
 $oneWindow = $null
-if (-not $Screenshot) {
+# (Checked first: a self-update cut off halfway can leave this file beside the UpdaterCore.ps1 from before, without these functions.)
+if (-not $Screenshot -and (Get-Command Enter-OneWindow -ErrorAction SilentlyContinue)) {
     $oneWindow = Enter-OneWindow $(if ($Reopen) { 10000 } else { 0 })
     if (-not $oneWindow) {
         if (-not (Show-OpenWindow)) { [void][Windows.Forms.MessageBox]::Show('Grumpy Shark Updater is already open. Look for it on your taskbar.', 'Grumpy Shark Addon Updater', 'OK', 'Information') }
@@ -261,7 +262,7 @@ function Show-Folder {
 
 # Asks first when a folder belongs to another WoW version, such as _retail_. No is the default.
 function Confirm-Folder($path) {
-    $game = Get-OtherGame $path
+    $game = if (Get-Command Get-OtherGame -ErrorAction SilentlyContinue) { Get-OtherGame $path }   # see Enter-OneWindow above
     if (-not $game) { return $true }
     $ans = [Windows.Forms.MessageBox]::Show("This looks like the addons folder for another version of WoW ($game). This updater only installs WoW Forever addons, which could break your addons there. Use it anyway?", 'Change folder', 'YesNo', 'Warning', 'Button2')
     return $ans -eq 'Yes'
@@ -539,7 +540,7 @@ $btnFolder.add_Click({
 })
 # After updating itself: a new window in place of this one. It can't open while this one holds the lock.
 function Restart-Window {
-    Exit-OneWindow $script:oneWindow; $script:oneWindow = $null
+    if ($script:oneWindow) { Exit-OneWindow $script:oneWindow; $script:oneWindow = $null }
     Start-Process (Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe') "-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -Reopen"
 }
 $btnFind.add_Click({ if (-not $script:busy) { Show-FindDialog } })
@@ -616,5 +617,5 @@ $form.add_Shown({
 $form.add_FormClosing({ param($s, $e) if ($script:busy) { $e.Cancel = $true; $status.Text = 'Hang on, still working - close me when this finishes.' } })
 
 $form.Height += 24   # room for the startup tick box; done after layout so the list stretches and the buttons move down
-try { [void]$form.ShowDialog() } finally { Exit-OneWindow $oneWindow }
+try { [void]$form.ShowDialog() } finally { if ($oneWindow) { Exit-OneWindow $oneWindow } }
 Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
